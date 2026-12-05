@@ -21,12 +21,20 @@ from mediapipe.tasks.python import vision
 from deadlift_rules import DeadliftState, evaluate_deadlift
 from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
-
-print("OpenCV:", cv2.__version__)
-print("Flask OK")
+from pose_tracking import SubjectTracker
 
 app = Flask(__name__)
-app.secret_key = os.environ.get("FLASK_SECRET", "dev-secret-change-me")
+_SECRET = os.environ.get("FLASK_SECRET")
+if not _SECRET:
+    # Sin FLASK_SECRET se usa una clave aleatoria: las sesiones se pierden al reiniciar,
+    # pero nadie puede falsificar cookies con una clave conocida.
+    _SECRET = secrets.token_hex(32)
+    app.logger.warning("FLASK_SECRET no está definida; se generó una clave temporal.")
+app.secret_key = _SECRET
+app.config.update(SESSION_COOKIE_HTTPONLY=True, SESSION_COOKIE_SAMESITE="Lax")
+CSRF_EXEMPT_ENDPOINTS = {"login", "static"}
+_INITIALIZED_DBS = set()
+_INIT_LOCK = threading.Lock()
 DB_PATH = os.path.join(os.path.dirname(__file__), "data", "app.db")
 UPLOAD_DIR = os.path.join(os.path.dirname(__file__), "uploads")
 ATTEMPT_UPLOAD_DIR = os.path.join(UPLOAD_DIR, "attempts")
@@ -39,11 +47,19 @@ _DEFAULT_MODEL_PATH = os.path.join(_MODEL_DIR, "pose_landmarker_full.task")
 if not os.path.exists(_DEFAULT_MODEL_PATH):
     _DEFAULT_MODEL_PATH = os.path.join(_MODEL_DIR, "pose_landmarker_lite.task")
 POSE_LANDMARKER_MODEL_PATH = os.environ.get("POSE_LANDMARKER_MODEL_PATH", _DEFAULT_MODEL_PATH)
+# Se detectan varias personas para poder seguir solo al atleta (ver pose_tracking.py).
+POSE_MAX_PEOPLE = int(os.environ.get("POSE_MAX_PEOPLE", "5"))
+# Umbral más bajo que el de fábrica (0.5) para encontrar al atleta entre varias personas.
+POSE_DETECTION_CONFIDENCE = float(os.environ.get("POSE_DETECTION_CONFIDENCE", "0.3"))
 POSE_LANDMARKER = None
 POSE_LANDMARKER_ERROR = None
 POSE_LANDMARKER_LOCK = threading.Lock()
+# El modelo en modo VIDEO no es seguro entre hilos y exige timestamps crecientes,
+# así que toda inferencia pasa por este lock y por un único reloj.
+POSE_DETECT_LOCK = threading.Lock()
+_LAST_POSE_TIMESTAMP_MS = 0
 
-LATEST_POSE_RESULT = {
+EMPTY_POSE_RESULT = {
     "timestamp_ms": None,
     "has_pose": False,
     "body_angles": {"knee_angle": None, "hip_angle": None, "elbow_angle": None},
@@ -56,8 +72,16 @@ LATEST_POSE_RESULT = {
     "reason": None,
     "result": None,
     "error": None,
+    "people": 0,
+    "manual_target": False,
+    "tracking": False,
 }
+# Último resultado de pose por usuario: cada quien solo ve su propia cámara.
+LATEST_POSE_RESULTS = {}
 LATEST_POSE_RESULT_LOCK = threading.Lock()
+# Persona que el usuario tocó en la imagen en vivo: owner -> (x, y) normalizados, o None
+# para volver a la selección automática. El stream la consume en el siguiente frame.
+POSE_TARGET_REQUESTS = {}
 RECORDINGS = {}
 RECORDINGS_LOCK = threading.Lock()
 
@@ -156,14 +180,51 @@ def init_db():
         )
         cur = conn.execute("SELECT COUNT(*) FROM users")
         if cur.fetchone()[0] == 0:
+            admin_password = os.environ.get("ADMIN_PASSWORD")
+            if not admin_password:
+                admin_password = secrets.token_urlsafe(12)
+                app.logger.warning(
+                    "Se creó el usuario 'admin' con la contraseña temporal: %s "
+                    "(cámbiala en Configuración o define ADMIN_PASSWORD).", admin_password,
+                )
             conn.execute(
                 "INSERT INTO users (username, password_hash) VALUES (?, ?)",
-                ("admin", generate_password_hash("admin123")),
+                ("admin", generate_password_hash(admin_password)),
             )
             conn.execute(
                 "UPDATE users SET role = 'admin' WHERE username = 'admin'"
             )
         conn.commit()
+
+
+def ensure_db_initialized():
+    with _INIT_LOCK:
+        if DB_PATH not in _INITIALIZED_DBS:
+            init_db()
+            _INITIALIZED_DBS.add(DB_PATH)
+
+
+def get_csrf_token():
+    token = session.get("csrf_token")
+    if not token:
+        token = session["csrf_token"] = secrets.token_hex(32)
+    return token
+
+
+app.jinja_env.globals["csrf_token"] = get_csrf_token
+
+
+@app.before_request
+def before_request():
+    # Crea o migra la base también con `flask run` o gunicorn, no solo con `python main.py`.
+    ensure_db_initialized()
+    if request.method != "POST" or request.endpoint in CSRF_EXEMPT_ENDPOINTS:
+        return
+    if not session.get("user"):
+        return  # cada ruta responde 401 o redirige al login
+    sent = request.form.get("csrf_token") or request.headers.get("X-CSRF-Token", "")
+    if not secrets.compare_digest(session.get("csrf_token", ""), sent):
+        abort(400)
 
 
 def get_user(username):
@@ -284,9 +345,9 @@ def get_pose_landmarker():
         options = vision.PoseLandmarkerOptions(
             base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL_PATH),
             running_mode=vision.RunningMode.VIDEO,
-            num_poses=1,
-            min_pose_detection_confidence=0.5,
-            min_pose_presence_confidence=0.5,
+            num_poses=POSE_MAX_PEOPLE,
+            min_pose_detection_confidence=POSE_DETECTION_CONFIDENCE,
+            min_pose_presence_confidence=POSE_DETECTION_CONFIDENCE,
             min_tracking_confidence=0.5,
             output_segmentation_masks=False,
         )
@@ -294,17 +355,32 @@ def get_pose_landmarker():
         return POSE_LANDMARKER
 
 
+def next_pose_timestamp(timestamp_ms):
+    """Devuelve un timestamp estrictamente creciente aunque varios flujos usen el modelo."""
+    global _LAST_POSE_TIMESTAMP_MS
+    _LAST_POSE_TIMESTAMP_MS = max(int(timestamp_ms), _LAST_POSE_TIMESTAMP_MS + 1)
+    return _LAST_POSE_TIMESTAMP_MS
+
+
 def detect_pose_from_frame(frame_bgr, timestamp_ms):
     landmarker = get_pose_landmarker()
     rgb_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
     mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
-    # detect_for_video requiere timestamp monotono en milisegundos.
-    return landmarker.detect_for_video(mp_image, int(timestamp_ms))
+    with POSE_DETECT_LOCK:
+        try:
+            # detect_for_video requiere timestamp monotono en milisegundos.
+            return landmarker.detect_for_video(mp_image, next_pose_timestamp(timestamp_ms))
+        except ValueError as exc:
+            raise RuntimeError(f"PoseLandmarker rechazó el frame: {exc}") from exc
 
 
-def get_primary_landmarks(pose_result):
+def get_primary_landmarks(pose_result, tracker=None):
     if not pose_result.pose_landmarks:
+        if tracker:
+            tracker.select([])
         return None
+    if tracker:
+        return tracker.select(pose_result.pose_landmarks)
     return pose_result.pose_landmarks[0]
 
 
@@ -344,19 +420,48 @@ def update_attempt_metrics(metrics, current):
         if value is None:
             continue
         metrics[target] = value if metrics[target] is None else min(metrics[target], value)
+    hip = current.get("hip_angle")
+    if hip is not None and "hip_max" in metrics:
+        metrics["hip_max"] = hip if metrics["hip_max"] is None else max(metrics["hip_max"], hip)
+
+
+SQUAT_MAX_KNEE = 100
+BENCH_MAX_ELBOW = 110
+DEADLIFT_MIN_HIP = 165
+
+
+def explain_lift_metrics(lift_type, metrics):
+    """Devuelve (resultado, razón). La razón explica por qué el intento es Nulo."""
+    if lift_type == "Squat":
+        knee = metrics.get("knee_min")
+        if knee is None:
+            return "Nulo", "No se pudo medir la rodilla: la pierna del atleta no se vio con claridad."
+        if knee > SQUAT_MAX_KNEE:
+            return "Nulo", (f"Profundidad insuficiente: la rodilla bajó hasta {knee:.0f}° "
+                            f"y se requiere {SQUAT_MAX_KNEE}° o menos.")
+        return "Bueno", None
+    if lift_type == "Bench":
+        elbow = metrics.get("elbow_min")
+        if elbow is None:
+            return "Nulo", "No se pudo medir el codo: el brazo del atleta no se vio con claridad."
+        if elbow > BENCH_MAX_ELBOW:
+            return "Nulo", (f"La barra no bajó lo suficiente: el codo llegó a {elbow:.0f}° "
+                            f"y se requiere {BENCH_MAX_ELBOW}° o menos.")
+        return "Bueno", None
+    if lift_type == "Deadlift":
+        # El peso muerto es válido si se llega a bloqueo: cadera extendida (ángulo máximo).
+        hip = metrics.get("hip_max")
+        if hip is None:
+            return "Nulo", "No se pudo medir la cadera: el atleta no se vio con claridad."
+        if hip < DEADLIFT_MIN_HIP:
+            return "Nulo", (f"Sin bloqueo completo: la cadera llegó a {hip:.0f}° "
+                            f"y se requiere {DEADLIFT_MIN_HIP}° o más.")
+        return "Bueno", None
+    return "Nulo", "Tipo de levantamiento desconocido."
 
 
 def evaluate_lift_metrics(lift_type, metrics):
-    if lift_type == "Squat":
-        knee = metrics.get("knee_min")
-        return "Bueno" if knee is not None and knee <= 100 else "Nulo"
-    if lift_type == "Bench":
-        elbow = metrics.get("elbow_min")
-        return "Bueno" if elbow is not None and elbow <= 110 else "Nulo"
-    if lift_type == "Deadlift":
-        hip = metrics.get("hip_min")
-        return "Bueno" if hip is not None and hip <= 160 else "Nulo"
-    return "Nulo"
+    return explain_lift_metrics(lift_type, metrics)[0]
 
 
 def serialize_landmarks(landmarks):
@@ -420,28 +525,30 @@ def draw_pose_overlay(frame_bgr, landmarks, metrics, result_label=None, overlay_
         (255, 255, 255),
         2,
     )
+    line = 100
     if back_angle is not None:
         cv2.putText(
             frame_bgr,
             f"Espalda: {back_angle:.1f}",
-            (10, 100),
+            (10, line),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (255, 255, 255),
             2,
         )
+        line += 25
     if result_label:
         cv2.putText(
             frame_bgr,
             f"Resultado: {result_label}",
-            (10, 100),
+            (10, line),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (0, 220, 120) if result_label == "Bueno" else (0, 120, 220),
             2,
         )
+        line += 25
     if overlay_info:
-        line = 125
         if overlay_info.get("exercise"):
             cv2.putText(
                 frame_bgr,
@@ -487,6 +594,72 @@ def draw_pose_overlay(frame_bgr, landmarks, metrics, result_label=None, overlay_
                 2,
             )
             line += 22
+    return frame_bgr
+
+
+REQUIREMENT_BAR_HOLD_SECONDS = 0.8
+
+
+def requirement_met(lift_type, metrics):
+    """Indica si los ángulos de ESTE frame cumplen el requisito del levantamiento."""
+    knee, hip, elbow = metrics.get("knee_angle"), metrics.get("hip_angle"), metrics.get("elbow_angle")
+    if lift_type == "Squat":
+        return knee is not None and knee <= SQUAT_MAX_KNEE
+    if lift_type == "Deadlift":
+        return (hip is not None and hip >= DEADLIFT_MIN_HIP
+                and (knee is None or knee >= DEADLIFT_MIN_HIP))
+    if lift_type == "Bench":
+        return elbow is not None and elbow <= BENCH_MAX_ELBOW
+    return False
+
+
+def _average_y(landmarks, indexes, min_visibility=0.35):
+    ys = [landmarks[i].y for i in indexes if getattr(landmarks[i], "visibility", 1.0) >= min_visibility]
+    return sum(ys) / len(ys) if ys else None
+
+
+def draw_requirement_bar(frame_bgr, landmarks, lift_type):
+    """Barra verde horizontal a la altura que marca el requisito cumplido:
+    caderas/glúteo en sentadilla y peso muerto, muñecas (barra) en press de banca."""
+    if lift_type == "Bench":
+        anchor = (15, 16)                 # muñecas
+        label = "CODO OK"
+    elif lift_type == "Squat":
+        anchor = (23, 24)                 # caderas (glúteo) por debajo del umbral de rodilla
+        label = "PROFUNDIDAD OK"
+    elif lift_type == "Deadlift":
+        anchor = (23, 24)                 # caderas extendidas en bloqueo
+        label = "BLOQUEO OK"
+    else:
+        return frame_bgr
+    y_norm = _average_y(landmarks, anchor)
+    if y_norm is None:
+        return frame_bgr
+    h, w = frame_bgr.shape[:2]
+    xs = [p.x for p in landmarks if getattr(p, "visibility", 1.0) >= 0.35] or [0.5]
+    margin = 0.08
+    x1 = int(max(0.0, min(xs) - margin) * w)
+    x2 = int(min(1.0, max(xs) + margin) * w)
+    y = int(min(max(y_norm, 0.0), 1.0) * h)
+    thickness = max(10, h // 40)
+    green = (40, 200, 60)
+    overlay = frame_bgr.copy()
+    cv2.rectangle(overlay, (x1, y - thickness // 2), (x2, y + thickness // 2), green, -1)
+    cv2.addWeighted(overlay, 0.8, frame_bgr, 0.2, 0, dst=frame_bgr)
+    # Etiqueta con fondo oscuro para que se lea sobre cualquier imagen.
+    (text_w, text_h), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+    text_y = max(text_h + 6, y - thickness)
+    cv2.rectangle(frame_bgr, (x1, text_y - text_h - 6), (x1 + text_w + 8, text_y + 4), (20, 20, 20), -1)
+    cv2.putText(frame_bgr, label, (x1 + 4, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.6, green, 2)
+    return frame_bgr
+
+
+def draw_other_person(frame_bgr, landmarks):
+    h, w = frame_bgr.shape[:2]
+    for start, end in POSE_CONNECTIONS:
+        p1, p2 = landmarks[start], landmarks[end]
+        cv2.line(frame_bgr, (int(p1.x * w), int(p1.y * h)), (int(p2.x * w), int(p2.y * h)),
+                 (150, 150, 150), 1)
     return frame_bgr
 
 
@@ -559,7 +732,7 @@ def analyze_attempt(video_path, lift_type):
     if not cap.isOpened():
         return {
             "ai_result": "Nulo",
-            "fail_reason": None,
+            "fail_reason": "No se pudo leer el video.",
             "body_angles": {},
             "image_path": None,
         }
@@ -567,8 +740,9 @@ def analyze_attempt(video_path, lift_type):
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
     sample_every = max(1, total_frames // 20) if total_frames else 5
     frame_index = 0
-    metrics = {"knee_min": None, "hip_min": None, "elbow_min": None}
+    metrics = {"knee_min": None, "hip_min": None, "elbow_min": None, "hip_max": None}
     key_frame = None
+    tracker = SubjectTracker(lost_after_frames=3)
 
     base_ts = int(time.monotonic() * 1000)
     while True:
@@ -584,11 +758,11 @@ def analyze_attempt(video_path, lift_type):
                 cap.release()
                 return {
                     "ai_result": "Nulo",
-                    "fail_reason": None,
+                    "fail_reason": "Análisis automático no disponible en este momento.",
                     "body_angles": {},
                     "image_path": None,
                 }
-            landmarks = get_primary_landmarks(result)
+            landmarks = get_primary_landmarks(result, tracker)
             if landmarks:
                 frame_metrics = build_pose_metrics(landmarks)
                 update_attempt_metrics(metrics, frame_metrics)
@@ -602,17 +776,17 @@ def analyze_attempt(video_path, lift_type):
     if key_frame is None:
         return {
             "ai_result": "Nulo",
-            "fail_reason": None,
+            "fail_reason": "No se detectó al atleta en el video.",
             "body_angles": metrics,
             "image_path": None,
         }
 
     image_path = save_frame_image(key_frame, "attempt")
 
-    ai_result = evaluate_lift_metrics(lift_type, metrics)
+    ai_result, fail_reason = explain_lift_metrics(lift_type, metrics)
     return {
         "ai_result": ai_result,
-        "fail_reason": None,
+        "fail_reason": fail_reason,
         "body_angles": metrics,
         "image_path": image_path,
     }
@@ -709,7 +883,7 @@ def register():
     return redirect("/settings")
 
 
-@app.route("/logout")
+@app.route("/logout", methods=["POST"])
 def logout():
     session.clear()
     return redirect("/login")
@@ -810,14 +984,11 @@ def settings():
         return redirect("/login")
     current_user = get_user(session["user"])
     is_admin = current_user["role"] == "admin"
-    session.setdefault("users_csrf", secrets.token_hex(32))
     error = None
     status_code = 200
     if request.method == "POST":
         if not is_admin:
             abort(403)
-        if not secrets.compare_digest(session["users_csrf"], request.form.get("csrf_token", "")):
-            abort(400)
         action = request.form.get("action")
         username = request.form.get("username", "").strip()
         password = request.form.get("password", "")
@@ -1036,25 +1207,30 @@ def attempt_auto():
     )
 
 
-def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, view=None, recording=None):
+def publish_pose_result(owner, **values):
+    with LATEST_POSE_RESULT_LOCK:
+        LATEST_POSE_RESULTS[owner] = {**EMPTY_POSE_RESULT, "updated_at": time.time(), **values}
+
+
+def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, view=None, recording=None, owner=None):
     try:
         cap = open_camera(camera_index)
     except RuntimeError as exc:
         if recording:
             recording.finish(reason="No se pudo abrir la cámara")
-        with LATEST_POSE_RESULT_LOCK:
-            LATEST_POSE_RESULT.update(
-                updated_at=time.time(), lift_type=lift_type or "", athlete_id=athlete_id,
-                has_pose=False, body_angles={}, landmarks=[], phase=None, status=None,
-                reason=None, result=None, error="Cámara no disponible",
-            )
+        publish_pose_result(
+            owner, lift_type=lift_type or "", athlete_id=athlete_id,
+            body_angles={}, error="Cámara no disponible",
+        )
         return
 
     frame_idx = 0
     base_ts = int(time.monotonic() * 1000)
-    metrics_min = {"knee_min": None, "hip_min": None, "elbow_min": None}
+    metrics_min = {"knee_min": None, "hip_min": None, "elbow_min": None, "hip_max": None}
     deadlift_state = DeadliftState()
     bench_state = BenchStateMachine(view=view or "frontal")
+    tracker = SubjectTracker(lift_type=lift_type)
+    requirement_met_at = None
     try:
         while True:
             ok, frame = cap.read()
@@ -1069,9 +1245,21 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
             overlay_info = None
             pose_error = None
             reason = None
+            with LATEST_POSE_RESULT_LOCK:
+                has_request = owner in POSE_TARGET_REQUESTS
+                target = POSE_TARGET_REQUESTS.pop(owner, None)
+            if has_request:
+                if target is None:
+                    tracker.clear_target()
+                else:
+                    tracker.request_target(*target)
             try:
                 pose_result = detect_pose_from_frame(frame, timestamp_ms)
-                landmarks = get_primary_landmarks(pose_result)
+                landmarks = get_primary_landmarks(pose_result, tracker)
+                # Las demás personas se dibujan en gris para que se vea a quién se sigue.
+                for other in tracker.last_candidates:
+                    if other is not landmarks:
+                        draw_other_person(frame, other)
                 if landmarks:
                     has_pose = True
                     if lift_type == "Deadlift":
@@ -1127,6 +1315,12 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                         frame, landmarks, metrics, result_label=result_label, overlay_info=overlay_info,
                         show_text=False,
                     )
+                    # La barra verde se mantiene un instante para que se alcance a ver.
+                    now = time.monotonic()
+                    if requirement_met(lift_type, metrics):
+                        requirement_met_at = now
+                    if requirement_met_at is not None and now - requirement_met_at <= REQUIREMENT_BAR_HOLD_SECONDS:
+                        frame = draw_requirement_bar(frame, landmarks, lift_type)
             except RuntimeError as exc:
                 print(f"PoseLandmarker error en realtime_pose_stream: {exc}")
                 pose_error = "Análisis automático no disponible en este momento."
@@ -1140,18 +1334,16 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                 saved_result = recording.snapshot().get("result")
                 result_label = saved_result["ai_result"] if saved_result and recording.mode == "automatic" else None
 
-            with LATEST_POSE_RESULT_LOCK:
-                # Estado compartido para consultas JSON en /api/pose/latest.
-                LATEST_POSE_RESULT["timestamp_ms"] = timestamp_ms
-                LATEST_POSE_RESULT["has_pose"] = has_pose
-                LATEST_POSE_RESULT["body_angles"] = metrics
-                LATEST_POSE_RESULT["landmarks"] = landmark_data
-                LATEST_POSE_RESULT.update(
-                    updated_at=time.time(), lift_type=lift_type or "", athlete_id=athlete_id,
-                    phase=(overlay_info or {}).get("phase"),
-                    status=(overlay_info or {}).get("status"), reason=reason,
-                    result=result_label, error=pose_error,
-                )
+            # Estado por usuario para consultas JSON en /api/pose/latest.
+            publish_pose_result(
+                owner, timestamp_ms=timestamp_ms, has_pose=has_pose, body_angles=metrics,
+                landmarks=landmark_data, lift_type=lift_type or "", athlete_id=athlete_id,
+                phase=(overlay_info or {}).get("phase"),
+                status=(overlay_info or {}).get("status"), reason=reason,
+                result=result_label, error=pose_error,
+                people=len(tracker.last_candidates), manual_target=tracker.manual,
+                tracking=tracker.locked,
+            )
 
             ret, jpg = cv2.imencode(".jpg", frame)
             if not ret:
@@ -1190,6 +1382,7 @@ def pose_stream():
             athlete_id=athlete_id,
             view=view,
             recording=recording,
+            owner=session.get("user"),
         ),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
@@ -1209,6 +1402,7 @@ def video_feed():
             lift_type=lift_type,
             athlete_id=athlete_id,
             view=view,
+            owner=session.get("user"),
         ),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
@@ -1292,42 +1486,42 @@ def recording_file(kind, filename):
     return send_from_directory(os.path.join(ATTEMPT_UPLOAD_DIR, kind), filename)
 
 
+@app.route("/api/pose/target", methods=["POST"])
+def api_pose_target():
+    """Fija al atleta tocándolo en la imagen en vivo, o vuelve a la selección automática."""
+    if require_login():
+        return jsonify(error="unauthorized"), 401
+    data = request.get_json(silent=True) or {}
+    if data.get("mode") == "auto":
+        target = None
+    else:
+        try:
+            x, y = float(data["x"]), float(data["y"])
+        except (KeyError, TypeError, ValueError):
+            return jsonify(error="Indica la posición tocada."), 400
+        if not (0 <= x <= 1 and 0 <= y <= 1):
+            return jsonify(error="La posición está fuera de la imagen."), 400
+        target = (x, y)
+    with LATEST_POSE_RESULT_LOCK:
+        POSE_TARGET_REQUESTS[session.get("user")] = target
+    return jsonify(ok=True, mode="auto" if target is None else "manual")
+
+
 @app.route("/api/pose/latest")
 def api_pose_latest():
     if require_login():
         return jsonify(error="unauthorized"), 401
     with LATEST_POSE_RESULT_LOCK:
+        latest = LATEST_POSE_RESULTS.get(session.get("user"), EMPTY_POSE_RESULT)
         payload = {
-            "timestamp_ms": LATEST_POSE_RESULT["timestamp_ms"],
-            "has_pose": LATEST_POSE_RESULT["has_pose"],
-            "body_angles": dict(LATEST_POSE_RESULT["body_angles"]),
-            "landmarks": list(LATEST_POSE_RESULT["landmarks"]),
-            **{key: LATEST_POSE_RESULT[key] for key in (
-                "updated_at", "lift_type", "athlete_id", "phase", "status", "reason", "result", "error"
-            )},
+            **latest,
+            "body_angles": dict(latest["body_angles"]),
+            "landmarks": list(latest["landmarks"]),
         }
     return jsonify(payload)
 
 
-@app.route("/api/pose/evaluate")
-def api_pose_evaluate():
-    if require_login():
-        return jsonify(error="unauthorized"), 401
-    lift_type = request.args.get("lift_type", "").strip()
-    if lift_type not in {"Squat", "Bench", "Deadlift"}:
-        return jsonify(error="lift_type invalido"), 400
-    with LATEST_POSE_RESULT_LOCK:
-        angles = dict(LATEST_POSE_RESULT["body_angles"])
-        has_pose = bool(LATEST_POSE_RESULT["has_pose"])
-    metrics = {
-        "knee_min": angles.get("knee_angle"),
-        "hip_min": angles.get("hip_angle"),
-        "elbow_min": angles.get("elbow_angle"),
-    }
-    label = evaluate_lift_metrics(lift_type, metrics) if has_pose else "Nulo"
-    return jsonify(ai_result=label, body_angles=angles, has_pose=has_pose)
-
-
 if __name__ == "__main__":
     init_db()
-    app.run(debug=True)
+    # Nunca activar el depurador por defecto: permite ejecutar código en el servidor.
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")

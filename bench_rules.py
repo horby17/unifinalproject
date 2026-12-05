@@ -207,7 +207,7 @@ class BenchStateMachine:
             if self.status != "VALIDO":
                 self.phase = BenchPhase.END
                 self.status = "NO_VALIDO"
-                self.reason = "timeout sin completar"
+                self.reason = "No se completó el levantamiento a tiempo."
                 if self.event_emitted != "fail":
                     event = "fail"
                     self.event_emitted = "fail"
@@ -258,7 +258,7 @@ class BenchStateMachine:
             if self.rebend_frames >= 4:
                 self.phase = BenchPhase.END
                 self.status = "NO_VALIDO"
-                self.reason = "re-bajada en ascenso"
+                self.reason = "La barra volvió a bajar durante la subida."
                 if self.event_emitted != "fail":
                     event = "fail"
                     self.event_emitted = "fail"

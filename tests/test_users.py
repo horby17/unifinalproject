@@ -22,12 +22,15 @@ class UserSettingsTests(unittest.TestCase):
             context = patch.object(main, name, value)
             context.start()
             self.addCleanup(context.stop)
+        env = patch.dict(os.environ, {'ADMIN_PASSWORD': 'admin123'})
+        env.start()
+        self.addCleanup(env.stop)
         main.init_db()
         self.client = main.app.test_client()
         self.client.post('/login', data={'username': 'admin', 'password': 'admin123'})
         self.client.get('/settings')
         with self.client.session_transaction() as session:
-            self.token = session['users_csrf']
+            self.token = session['csrf_token']
 
     def post(self, **data):
         return self.client.post('/settings', data={'csrf_token': self.token, **data})
@@ -60,7 +63,10 @@ class UserSettingsTests(unittest.TestCase):
         self.assertEqual(self.post(action='update', user_id=admin_id, username='admin', role='user').status_code, 400)
         other = main.app.test_client()
         other.post('/login', data={'username': 'operador', 'password': 'password123'})
-        self.assertEqual(other.post('/settings', data={'action': 'create'}).status_code, 403)
+        other.get('/settings')
+        with other.session_transaction() as session:
+            other_token = session['csrf_token']
+        self.assertEqual(other.post('/settings', data={'action': 'create', 'csrf_token': other_token}).status_code, 403)
         self.assertNotIn('Usuarios del sistema', other.get('/settings').get_data(as_text=True))
         self.assertEqual(main.app.test_client().post('/register', data={'username': 'intruso', 'password': 'password123'}).location, '/login')
         self.assertIsNone(main.get_user('intruso'))

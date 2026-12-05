@@ -30,12 +30,12 @@ class RecordingTests(unittest.TestCase):
         self.saved = []
         self.frame = np.zeros((48, 64, 3), dtype=np.uint8)
 
-    def make(self, lift="Squat", mode="automatic", writer=FakeWriter):
+    def make(self, lift="Squat", mode="automatic", writer=FakeWriter, min_duration=0, post_roll=0):
         def persist(recording, frame, result, reason, metrics):
             self.saved.append((result, reason, metrics, frame.copy()))
             return {"ai_result": result, "fail_reason": reason}
         return LiftRecording("admin", 1, lift, mode, self.temp.name, persist,
-                             clock=lambda: self.now, writer_factory=writer)
+                             clock=lambda: self.now, writer_factory=writer, min_duration=min_duration, post_roll=post_roll)
 
     def feed(self, recording, knee=175, hip=175, has_pose=True, phase=None, status=None, reason=None, count=1):
         for _ in range(count):
@@ -78,7 +78,8 @@ class RecordingTests(unittest.TestCase):
         self.start_squat(r)
         self.feed(r, knee=120, hip=130)
         self.feed(r, count=3)
-        self.assertEqual(self.saved[0][:2], ("Nulo", "Profundidad insuficiente"))
+        self.assertEqual(self.saved[0][0], "Nulo")
+        self.assertTrue(self.saved[0][1].startswith("Profundidad insuficiente: la rodilla bajó hasta"), self.saved[0][1])
 
     def test_pose_loss_saves_failed_attempt(self):
         r = self.make()
@@ -153,6 +154,71 @@ class RecordingTests(unittest.TestCase):
             self.assertEqual(frame.shape, self.frame.shape)
         finally:
             cap.release()
+
+    def test_result_waits_until_video_lasts_five_seconds(self):
+        writers = []
+
+        def writer(*args):
+            writers.append(FakeWriter())
+            return writers[-1]
+
+        r = self.make(writer=writer, min_duration=5, post_roll=1.5)
+        self.start_squat(r)
+        self.feed(r, knee=85, hip=90)
+        self.feed(r, count=3)
+        self.assertEqual(r.state, "recording")  # resultado decidido, el video sigue
+        self.assertIn("Bueno", r.message)
+        self.feed(r, knee=60, hip=60, count=10)  # lo que pase después no cambia el resultado
+        self.feed(r, has_pose=False, knee=None, hip=None, count=40)
+        self.assertEqual(r.state, "done")
+        self.assertEqual(self.saved[0][0], "Bueno")
+        self.assertEqual(self.saved[0][2]["knee_min"], 85)
+        # A 10 frames por segundo de cámara, el video igual dura lo real (≥ 5 s a 20 fps).
+        self.assertGreaterEqual(len(writers[0].frames) / 20, 5)
+
+    def test_user_stop_keeps_decided_result(self):
+        r = self.make(min_duration=5)
+        self.start_squat(r)
+        self.feed(r, knee=120, hip=120)
+        self.feed(r, count=3)
+        r.finish(reason="Grabación detenida por el usuario")
+        self.assertEqual(self.saved[0][0], "Nulo")
+        self.assertIn("Profundidad insuficiente", self.saved[0][1])
+
+    def test_nulo_always_has_a_reason(self):
+        r = self.make(lift="Deadlift")
+        self.feed(r, phase="SETUP", count=3)
+        self.feed(r, phase="PULL")
+        self.feed(r, phase="DOWN", status="NO_VALIDO", reason=None)
+        self.assertEqual(self.saved[0][0], "Nulo")
+        self.assertTrue(self.saved[0][1])
+
+    def test_video_covers_everything_from_start_to_result(self):
+        writers = []
+
+        def writer(*args):
+            writers.append(FakeWriter())
+            return writers[-1]
+
+        r = self.make(writer=writer, min_duration=5, post_roll=1.5)
+        # El atleta tarda 6 s en prepararse antes de bajar: eso también debe quedar grabado.
+        self.feed(r, knee=None, hip=None, has_pose=False, count=60)
+        self.start_squat(r)
+        self.feed(r, knee=85, hip=90)
+        self.feed(r, count=3)          # resultado decidido
+        self.feed(r, count=20)         # 2 s más: supera el post-roll de 1.5 s
+        self.assertEqual(r.state, "done")
+        seconds = len(writers[0].frames) / 20
+        self.assertGreaterEqual(seconds, 6 + 0.6 + 0.4 + 1.5)
+        self.assertLess(seconds, 10)   # no sigue grabando indefinidamente
+
+    def test_stopping_before_lift_starts_discards_video(self):
+        r = self.make()
+        self.feed(r, count=5)
+        r.finish(reason="Grabación detenida por el usuario")
+        self.assertEqual(r.state, "cancelled")
+        self.assertEqual(self.saved, [])
+        self.assertFalse((r.output_dir / r.video_filename).exists())
 
 
 if __name__ == "__main__":

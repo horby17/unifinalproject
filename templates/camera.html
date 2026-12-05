@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 
 {% block extra_css %}
-<link href="/static/css/camera.css" rel="stylesheet" />
+<link href="/static/css/camera.css?v=2" rel="stylesheet" />
 {% endblock %}
 
 {% block content %}
@@ -105,7 +105,11 @@
           <strong id="cameraPlaceholderTitle">Preparando cámara</strong>
           <span id="cameraPlaceholderDetail">La vista en tiempo real aparecerá aquí.</span>
         </div>
-        <img id="poseStream" hidden alt="Stream de pose" class="w-full rounded-lg border border-gray-200 dark:border-gray-800">
+        <img id="poseStream" hidden alt="Stream de pose. Toca al atleta para seguirlo." class="pose-stream-selectable w-full rounded-lg border border-gray-200 dark:border-gray-800">
+        <div id="poseTarget" class="pose-target text-sm text-gray-600 dark:text-gray-300" hidden>
+          <span id="poseTargetHelp" role="status">Si hay varias personas, toca al atleta en la imagen para seguirlo.</span>
+          <button type="button" id="poseTargetAuto" class="pose-target-auto" hidden>Volver a selección automática</button>
+        </div>
         <section class="pose-analysis" aria-labelledby="poseAnalysisTitle">
           <div class="pose-analysis-heading">
             <h4 id="poseAnalysisTitle" class="text-sm font-semibold text-gray-800 dark:text-white/90">Análisis en tiempo real</h4>
@@ -142,5 +146,5 @@
 {% endblock %}
 
 {% block extra_js %}
-<script src="/static/js/app.js"></script>
+<script src="/static/js/app.js?v=2"></script>
 {% endblock %}

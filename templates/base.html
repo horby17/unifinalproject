@@ -7,6 +7,7 @@
       content="width=device-width, user-scalable=no, initial-scale=1.0, maximum-scale=1.0, minimum-scale=1.0"
     />
     <meta http-equiv="X-UA-Compatible" content="ie=edge" />
+    <meta name="csrf-token" content="{{ csrf_token() }}" />
     <title>{{ page_title }} | Evolution Machine</title>
     <link rel="icon" href="/static/tailadmin/favicon.ico" />
     <link href="/static/tailadmin/style.css" rel="stylesheet" />
@@ -242,7 +243,9 @@
                   </a>
                 </li>
                 <li>
-                  <a href="/logout" class="menu-item group menu-item-inactive">
+                  <form method="post" action="/logout">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token() }}" />
+                  <button type="submit" class="menu-item group menu-item-inactive w-full">
                     <svg
                       class="menu-item-icon-inactive"
                       width="24"
@@ -267,7 +270,8 @@
                     <span class="menu-item-text" :class="sidebarToggle ? 'lg:hidden' : ''">
                       Salir
                     </span>
-                  </a>
+                  </button>
+                  </form>
                 </li>
               </ul>
             </div>

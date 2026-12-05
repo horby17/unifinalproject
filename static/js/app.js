@@ -74,7 +74,9 @@ async function recordingRequest(url, options = {}) {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const response = await fetch(url, { ...options, signal: controller.signal, cache: "no-store" });
+    const csrfToken = document.querySelector('meta[name="csrf-token"]')?.content || "";
+    const headers = { ...(options.headers || {}), "X-CSRF-Token": csrfToken };
+    const response = await fetch(url, { ...options, headers, signal: controller.signal, cache: "no-store" });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "No se pudo actualizar la grabación.");
     return data;
@@ -173,6 +175,10 @@ const posePhase = document.getElementById("posePhase");
 const poseLiftStatus = document.getElementById("poseLiftStatus");
 const poseLiveResult = document.getElementById("poseLiveResult");
 const poseReason = document.getElementById("poseReason");
+const poseTarget = document.getElementById("poseTarget");
+const poseTargetHelp = document.getElementById("poseTargetHelp");
+const poseTargetAuto = document.getElementById("poseTargetAuto");
+let poseTargetPending = false;
 const poseLabels = {
   SETUP: "Preparación", PULL: "Ascenso", LOCKOUT: "Bloqueo", DOWN: "Descenso",
   IDLE: "En espera", UNRACK: "Salida del soporte", DESCENT: "Descenso",
@@ -199,6 +205,52 @@ function renderPoseAnalysis(data, message) {
   poseLiveResult.textContent = hasPose ? label(data.result) : "—";
   poseReason.textContent = hasPose ? data.reason || "" : "";
   poseReason.hidden = !poseReason.textContent;
+  renderPoseTarget(data);
+}
+
+function renderPoseTarget(data) {
+  if (!poseTarget) return;
+  poseTarget.hidden = poseStream.hidden;
+  if (!data) return;
+  const people = data.people || 0;
+  poseTargetAuto.hidden = !data.manual_target;
+  if (poseTargetPending && !data.manual_target) return;  // aún buscando a la persona tocada
+  poseTargetPending = false;
+  if (data.manual_target) {
+    poseTargetHelp.textContent = "Siguiendo al atleta que elegiste (en color). Toca a otra persona para cambiar.";
+  } else if (people > 1) {
+    poseTargetHelp.textContent = `Se ven ${people} personas. Si no sigue al atleta correcto, tócalo en la imagen.`;
+  } else {
+    poseTargetHelp.textContent = "Si hay varias personas, toca al atleta en la imagen para seguirlo.";
+  }
+}
+
+async function sendPoseTarget(body) {
+  try {
+    await recordingRequest("/api/pose/target", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body),
+    });
+  } catch (error) {
+    poseTargetPending = false;
+    poseTargetHelp.textContent = "No se pudo seleccionar al atleta. Intenta de nuevo.";
+  }
+}
+
+if (poseStream && poseTarget) {
+  poseStream.addEventListener("click", event => {
+    const rect = poseStream.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width;
+    const y = (event.clientY - rect.top) / rect.height;
+    if (x < 0 || x > 1 || y < 0 || y > 1) return;
+    poseTargetPending = true;
+    poseTargetHelp.textContent = "Buscando a la persona que tocaste…";
+    sendPoseTarget({ x, y });
+  });
+  poseTargetAuto.addEventListener("click", () => {
+    poseTargetPending = false;
+    poseTargetHelp.textContent = "Selección automática activada.";
+    sendPoseTarget({ mode: "auto" });
+  });
 }
 
 function restartPoseAnalysis(disabled) {
@@ -241,6 +293,7 @@ function restartPoseAnalysis(disabled) {
 
 function showCameraPlaceholder(title, detail) {
   poseStream.hidden = true;
+  if (poseTarget) poseTarget.hidden = true;
   cameraPlaceholder.hidden = false;
   cameraPlaceholderTitle.textContent = title;
   cameraPlaceholderDetail.textContent = detail;
@@ -251,6 +304,7 @@ if (poseStream) {
     if (isCameraDisabled() || !poseStream.getAttribute("src")) return;
     poseStream.hidden = false;
     cameraPlaceholder.hidden = true;
+    if (poseTarget) poseTarget.hidden = false;
   });
   poseStream.addEventListener("error", () => {
     if (isCameraDisabled() || !poseStream.getAttribute("src")) return;

@@ -31,3 +31,6 @@ frames/
 # OS files
 .DS_Store
 Thumbs.db
+
+# Local database (contains users and password hashes)
+data/*.db

@@ -156,7 +156,11 @@ class DeadliftState:
                 if self.down_frames >= 6:
                     self.phase = DeadliftPhase.DOWN
                     self.status = "NO_VALIDO"
-                    self.reason = "sin bloqueo completo"
+                    self.reason = (
+                        "Sin bloqueo completo: rodilla "
+                        f"{self.metrics_max['knee_max'] or 0:.0f}° y cadera {self.metrics_max['hip_max'] or 0:.0f}° "
+                        "(se requieren 165° en ambas)."
+                    )
                     if self.event_emitted != "fail":
                         event = "fail"
                         self.event_emitted = "fail"
@@ -176,9 +180,6 @@ class DeadliftState:
         return DeadliftResult(self.phase, self.status, self.reason, metrics, event)
 
 
-_DEFAULT_STATE = DeadliftState()
-
-
-def evaluate_deadlift(landmarks: Optional[Sequence], timestamp_ms: int, state: Optional[DeadliftState] = None) -> DeadliftResult:
-    active_state = state or _DEFAULT_STATE
-    return active_state.update(landmarks, timestamp_ms)
+def evaluate_deadlift(landmarks: Optional[Sequence], timestamp_ms: int, state: DeadliftState) -> DeadliftResult:
+    # El estado es obligatorio: uno compartido mezclaría intentos de distintos levantamientos.
+    return state.update(landmarks, timestamp_ms)

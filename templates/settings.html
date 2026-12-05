@@ -42,7 +42,7 @@
               <button type="button" class="admin-button" data-edit-user="{{ user.id }}" data-username="{{ user.username }}" data-role="{{ user.role }}" aria-label="Editar {{ user.username }}">Editar</button>
               {% if user.id != current_user_id %}
               <form method="post" action="/settings" onsubmit="return confirm('¿Deseas {{ 'desactivar' if user.is_active else 'reactivar' }} este usuario?')">
-                <input type="hidden" name="csrf_token" value="{{ session.users_csrf }}"><input type="hidden" name="action" value="toggle"><input type="hidden" name="user_id" value="{{ user.id }}">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="action" value="toggle"><input type="hidden" name="user_id" value="{{ user.id }}">
                 <button class="admin-button {{ 'admin-danger' if user.is_active else 'admin-activate' }}">{{ 'Desactivar' if user.is_active else 'Reactivar' }}</button>
               </form>
               {% endif %}
@@ -59,7 +59,7 @@
   <dialog id="user-dialog" class="admin-dialog" {% if error and request.form.get('action') in ['create', 'update'] %}data-reopen="true"{% endif %}>
     <form method="post" action="/settings" id="user-form">
       <header class="admin-dialog-header"><div><h2 id="user-dialog-title">Crear usuario</h2><p>Configura la cuenta y sus permisos de acceso.</p></div><button type="button" class="admin-close" data-close-dialog aria-label="Cerrar">×</button></header>
-      <input type="hidden" name="csrf_token" value="{{ session.users_csrf }}">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
       <input type="hidden" name="action" id="user-action" value="{{ request.form.get('action', 'create') if error else 'create' }}">
       <input type="hidden" name="user_id" id="user-id" value="{{ request.form.get('user_id', '') if error else '' }}">
       <div class="admin-dialog-body">

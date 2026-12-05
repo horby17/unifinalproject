@@ -39,6 +39,8 @@ class RecordingRouteTests(unittest.TestCase):
         self.client = main.app.test_client()
         with self.client.session_transaction() as session:
             session["user"] = "admin"
+            session["csrf_token"] = "test-token"
+        self.client.environ_base["HTTP_X_CSRF_TOKEN"] = "test-token"
 
     def create(self, mode="normal", lift_type="Squat"):
         return self.client.post("/api/recordings", json={"athlete_id": 1, "lift_type": lift_type, "mode": mode})
@@ -72,6 +74,7 @@ class RecordingRouteTests(unittest.TestCase):
         response = self.create("automatic", "Bench")
         recording_id = response.json["id"]
         recording = main.RECORDINGS[recording_id]
+        recording.min_duration = recording.post_roll = 0  # sin esperar en el test
         frame = np.zeros((48, 64, 3), dtype=np.uint8)
         for _ in range(3):
             recording.process(frame, True, {"elbow_angle": 175}, phase="IDLE")
@@ -123,7 +126,8 @@ class RecordingRouteTests(unittest.TestCase):
              patch.object(main, "get_primary_landmarks", return_value=[object()]), \
              patch.object(main, "serialize_landmarks", return_value=[]), \
              patch.object(main, "build_pose_metrics", side_effect=lambda _: next(metrics)), \
-             patch.object(main, "draw_pose_overlay", side_effect=lambda frame, *args, **kwargs: frame):
+             patch.object(main, "draw_pose_overlay", side_effect=lambda frame, *args, **kwargs: frame), \
+             patch.object(main, "draw_requirement_bar", side_effect=lambda frame, *args, **kwargs: frame):
             with self.client.get(f"/pose/stream?recording_id={recording_id}") as response:
                 self.assertEqual(response.data.count(b"Content-Type: image/jpeg"), len(readings))
         self.assertTrue(camera.released)

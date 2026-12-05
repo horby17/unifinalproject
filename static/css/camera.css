@@ -122,3 +122,9 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 }
+
+.pose-stream-selectable { cursor: crosshair; }
+.pose-target { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem; margin-top: 0.5rem; }
+.pose-target[hidden] { display: none; }
+.pose-target-auto { border: 1px solid currentColor; border-radius: 0.5rem; padding: 0.25rem 0.75rem; font-weight: 500; }
+.pose-target-auto[hidden] { display: none; }
