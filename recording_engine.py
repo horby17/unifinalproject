@@ -14,6 +14,14 @@ MIN_VIDEO_SECONDS = 5.0       # duración mínima total del video
 POST_ROLL_SECONDS = 1.5       # segundos que se siguen grabando después del resultado
 MAX_WAIT_SECONDS = 120.0      # sin iniciar el levantamiento en este tiempo, se cancela
 
+# Fases de cada máquina de estados: posición inicial y fases en las que ya empezó.
+INITIAL_PHASES = {"Deadlift": "SETUP", "Bench": "IDLE", "Squat": "STANDING"}
+ACTIVE_PHASES = {
+    "Deadlift": {"PULL"},
+    "Bench": {"UNRACK", "DESCENT", "CHEST", "ASCENT"},
+    "Squat": {"DESCENDING", "BOTTOM_POSITION", "ASCENDING"},
+}
+
 
 class LiftRecording:
     def __init__(self, owner, athlete_id, lift_type, mode, output_dir, persist,
@@ -140,7 +148,9 @@ class LiftRecording:
                     self.ready = False
                     self.message = "Esperando una postura visible"
                     return
-                if self.lift_type == "Squat":
+                # Con fase (máquina de estados de squat_rules) la sentadilla sigue el mismo
+                # camino que banca y peso muerto; sin fase se conserva la lógica anterior.
+                if self.lift_type == "Squat" and phase is None:
                     upright = knee is not None and hip is not None and knee >= 165 and hip >= 155
                     self.ready_frames = self.ready_frames + 1 if upright else 0
                     self.ready = self.ready or self.ready_frames >= 3
@@ -149,9 +159,9 @@ class LiftRecording:
                     start = self.movement_frames >= 3
                     self.message = "Listo: inicia la sentadilla" if self.ready else "Colócate de pie para iniciar"
                 else:
-                    initial = "SETUP" if self.lift_type == "Deadlift" else "IDLE"
+                    initial = INITIAL_PHASES.get(self.lift_type, "IDLE")
                     self.ready = self.ready or (phase == initial and self.pose_frames >= 3)
-                    active_phases = {"PULL"} if self.lift_type == "Deadlift" else {"UNRACK", "DESCENT", "CHEST", "ASCENT"}
+                    active_phases = ACTIVE_PHASES.get(self.lift_type, set())
                     start = self.ready and phase in active_phases
                     self.message = "Listo: inicia el levantamiento" if self.ready else "Esperando postura inicial"
                 if start:
@@ -169,12 +179,15 @@ class LiftRecording:
                 if self._can_close(now):
                     self.finish()
                 return
-            if knee is not None:
-                if self.knee_min is None or knee < self.knee_min:
-                    self.knee_min = knee
+            # Con la máquina de estados se usa su profundidad robusta (mediana de varios
+            # frames), no el ángulo crudo de un frame suelto.
+            depth = metrics.get("knee_min") if (self.lift_type == "Squat" and phase is not None) else knee
+            if depth is not None:
+                if self.knee_min is None or depth < self.knee_min:
+                    self.knee_min = depth
                     if self.lift_type == "Squat":
                         self.evidence_frame = frame.copy()
-            if self.lift_type == "Squat":
+            if self.lift_type == "Squat" and phase is None:
                 upright = knee is not None and hip is not None and knee >= 165 and hip >= 155
                 self.return_frames = self.return_frames + 1 if upright else 0
                 if self.return_frames >= 3:

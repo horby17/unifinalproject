@@ -1,0 +1,152 @@
+"""Máquina de estados de la sentadilla (Squat).
+
+Fases: STANDING -> DESCENDING -> BOTTOM_POSITION -> ASCENDING -> LOCKOUT.
+
+Los umbrales son los que ya usaba el proyecto (no se agregan criterios nuevos):
+  * Profundidad: ángulo de rodilla <= SQUAT_MAX_KNEE (100°), como en ``explain_lift_metrics``.
+  * De pie / bloqueo: rodilla >= 165° y cadera >= 155°, como en ``recording_engine``.
+  * Inicio del descenso: rodilla < 150° durante 3 frames, como en ``recording_engine``.
+
+Cambios respecto a la versión anterior (que guardaba el mínimo de rodilla de cualquier frame):
+  * La profundidad se evalúa con la mediana de 3 mediciones válidas consecutivas
+    (``StableExtremum``): un solo frame atípico no decide el intento.
+  * Cada transición exige varios frames seguidos (histéresis) y las mediciones ausentes
+    no producen transiciones ni se sustituyen por valores anteriores.
+  * Si no hubo mediciones suficientes de la rodilla, el intento se marca como no evaluable.
+"""
+
+import enum
+from dataclasses import dataclass
+from typing import Dict, Optional
+
+from pose_quality import StableExtremum
+
+SQUAT_MAX_KNEE = 100           # profundidad requerida (criterio existente)
+UPRIGHT_KNEE = 165             # de pie / bloqueo (criterio existente de recording_engine)
+UPRIGHT_HIP = 155
+DESCENT_START_KNEE = 150       # inicio del movimiento (criterio existente de recording_engine)
+
+CONFIRM_FRAMES = 3             # frames seguidos para confirmar de pie, inicio y bloqueo
+BOTTOM_CONFIRM_FRAMES = 2      # frames sin seguir bajando para confirmar el fondo
+ASCENT_DELTA = 10.0            # grados por encima del fondo para considerar que sube
+ASCENT_CONFIRM_FRAMES = 2
+REDESCENT_DELTA = 3.0          # grados por debajo del fondo para volver a "bajando"
+STILL_TOLERANCE = 0.5          # variación (grados) que se considera "sin seguir bajando"
+
+
+class SquatPhase(str, enum.Enum):
+    STANDING = "STANDING"
+    DESCENDING = "DESCENDING"
+    BOTTOM_POSITION = "BOTTOM_POSITION"
+    ASCENDING = "ASCENDING"
+    LOCKOUT = "LOCKOUT"
+
+
+@dataclass
+class SquatResult:
+    phase: SquatPhase
+    status: str                 # PENDIENTE, VALIDO o NO_VALIDO
+    reason: Optional[str]
+    metrics: Dict[str, Optional[float]]
+    event: Optional[str]        # "start", "lockout" (válido) o "fail"
+
+
+class SquatStateMachine:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        """Prepara un intento nuevo."""
+        self.phase = SquatPhase.STANDING
+        self.status = "PENDIENTE"
+        self.reason = None
+        self.ready = False
+        self.evaluable = None
+        self.upright_frames = 0
+        self.descent_frames = 0
+        self.bottom_frames = 0
+        self.ascent_frames = 0
+        self.lockout_frames = 0
+        self.prev_stable = None
+        self.start_ts = None
+        self.depth = StableExtremum("min", window=3)
+
+    @property
+    def finished(self):
+        return self.phase == SquatPhase.LOCKOUT
+
+    def _metrics(self, angles):
+        metrics = dict(angles)
+        metrics["knee_min"] = self.depth.value
+        metrics["knee_samples"] = self.depth.samples
+        metrics["evaluable"] = self.evaluable
+        return metrics
+
+    def _finish(self):
+        knee_min = self.depth.value
+        if knee_min is None:
+            self.evaluable = False
+            self.status = "NO_VALIDO"
+            self.reason = "No se pudo medir la profundidad de la sentadilla."
+            return "fail"
+        self.evaluable = True
+        if knee_min <= SQUAT_MAX_KNEE:
+            self.status, self.reason = "VALIDO", None
+            return "lockout"
+        self.status = "NO_VALIDO"
+        self.reason = (f"Profundidad insuficiente: la rodilla bajó hasta {knee_min:.0f}° "
+                       f"y se requiere {SQUAT_MAX_KNEE}° o menos.")
+        return "fail"
+
+    def update(self, angles: Dict[str, Optional[float]], timestamp_ms: int) -> SquatResult:
+        """``angles``: ángulos ya validados del frame (``knee_angle``, ``hip_angle``…)."""
+        angles = angles or {}
+        knee, hip = angles.get("knee_angle"), angles.get("hip_angle")
+        event = None
+        if self.finished:
+            return SquatResult(self.phase, self.status, self.reason, self._metrics(angles), None)
+
+        upright = knee is not None and hip is not None and knee >= UPRIGHT_KNEE and hip >= UPRIGHT_HIP
+        self.upright_frames = self.upright_frames + 1 if upright else 0
+
+        if self.phase == SquatPhase.STANDING:
+            if self.upright_frames >= CONFIRM_FRAMES:
+                self.ready = True
+            if self.ready:
+                below = knee is not None and knee < DESCENT_START_KNEE
+                self.descent_frames = self.descent_frames + 1 if below else 0
+                if self.descent_frames >= CONFIRM_FRAMES:
+                    self.phase = SquatPhase.DESCENDING
+                    self.start_ts = timestamp_ms
+                    self.upright_frames = 0
+                    event = "start"
+            return SquatResult(self.phase, self.status, self.reason, self._metrics(angles), event)
+
+        # Desde aquí el movimiento empezó: se acumula la profundidad robusta.
+        stable = self.depth.add(knee)
+        knee_min = self.depth.value
+
+        if self.phase == SquatPhase.DESCENDING:
+            if stable is not None and self.prev_stable is not None:
+                still = stable >= self.prev_stable - STILL_TOLERANCE
+                self.bottom_frames = self.bottom_frames + 1 if still else 0
+                if self.bottom_frames >= BOTTOM_CONFIRM_FRAMES:
+                    self.phase = SquatPhase.BOTTOM_POSITION
+                    self.bottom_frames = 0
+        if self.phase in (SquatPhase.DESCENDING, SquatPhase.BOTTOM_POSITION):
+            rising = stable is not None and knee_min is not None and stable >= knee_min + ASCENT_DELTA
+            self.ascent_frames = self.ascent_frames + 1 if rising else 0
+            if self.ascent_frames >= ASCENT_CONFIRM_FRAMES:
+                self.phase = SquatPhase.ASCENDING
+                self.ascent_frames = 0
+            elif (self.phase == SquatPhase.BOTTOM_POSITION and stable is not None
+                  and self.prev_stable is not None and stable < self.prev_stable - REDESCENT_DELTA):
+                self.phase = SquatPhase.DESCENDING   # seguía bajando
+        elif self.phase == SquatPhase.ASCENDING:
+            if self.upright_frames >= CONFIRM_FRAMES:
+                self.phase = SquatPhase.LOCKOUT
+                event = self._finish()
+
+        if stable is not None:
+            self.prev_stable = stable
+        return SquatResult(self.phase, self.status, self.reason, self._metrics(angles), event)

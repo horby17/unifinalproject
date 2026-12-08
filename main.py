@@ -1,4 +1,5 @@
 import json
+import logging
 import secrets
 from contextlib import closing
 import math
@@ -22,6 +23,11 @@ from deadlift_rules import DeadliftState, evaluate_deadlift
 from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
 from pose_tracking import SubjectTracker
+from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d
+from squat_rules import SQUAT_MAX_KNEE, SquatStateMachine
+import vision_config
+
+pose_logger = logging.getLogger("evolution.pose")
 
 app = Flask(__name__)
 _SECRET = os.environ.get("FLASK_SECRET")
@@ -42,11 +48,9 @@ ENGINE = create_engine(f"sqlite:///{DB_PATH}", future=True)
 SessionLocal = sessionmaker(bind=ENGINE, expire_on_commit=False, future=True)
 Base = declarative_base()
 
-_MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
-_DEFAULT_MODEL_PATH = os.path.join(_MODEL_DIR, "pose_landmarker_full.task")
-if not os.path.exists(_DEFAULT_MODEL_PATH):
-    _DEFAULT_MODEL_PATH = os.path.join(_MODEL_DIR, "pose_landmarker_lite.task")
-POSE_LANDMARKER_MODEL_PATH = os.environ.get("POSE_LANDMARKER_MODEL_PATH", _DEFAULT_MODEL_PATH)
+# Modelo: POSE_MODEL=lite|full|heavy (por defecto full) o POSE_LANDMARKER_MODEL_PATH.
+# Si falta el archivo pedido se recurre a otro disponible (ver vision_config).
+POSE_LANDMARKER_MODEL_PATH, POSE_MODEL_VARIANT = vision_config.resolve_model_path()
 # Se detectan varias personas para poder seguir solo al atleta (ver pose_tracking.py).
 POSE_MAX_PEOPLE = int(os.environ.get("POSE_MAX_PEOPLE", "5"))
 # Umbral más bajo que el de fábrica (0.5) para encontrar al atleta entre varias personas.
@@ -75,6 +79,8 @@ EMPTY_POSE_RESULT = {
     "people": 0,
     "manual_target": False,
     "tracking": False,
+    "performance": None,
+    "quality": None,
 }
 # Último resultado de pose por usuario: cada quien solo ve su propia cámara.
 LATEST_POSE_RESULTS = {}
@@ -300,8 +306,8 @@ def save_upload(file_storage, subdir):
     if not filename:
         return None
     unique_name = f"{uuid.uuid4().hex}-{filename}"
-    rel_path = os.path.join("uploads", "attempts", subdir, unique_name)
-    abs_path = os.path.join(os.path.dirname(__file__), rel_path)
+    rel_path = "/".join(("uploads", "attempts", subdir, unique_name))
+    abs_path = os.path.join(os.path.dirname(__file__), "uploads", "attempts", subdir, unique_name)
     file_storage.save(abs_path)
     return f"/{rel_path}"
 
@@ -313,7 +319,7 @@ def save_video_blob(file_storage):
 def save_frame_image(frame, prefix="frame"):
     os.makedirs(os.path.join(ATTEMPT_UPLOAD_DIR, "images"), exist_ok=True)
     filename = f"{prefix}-{uuid.uuid4().hex}.jpg"
-    rel_path = os.path.join("uploads", "attempts", "images", filename)
+    rel_path = "/".join(("uploads", "attempts", "images", filename))
     abs_path = os.path.join(ATTEMPT_UPLOAD_DIR, "images", filename)
     if not cv2.imwrite(abs_path, frame):
         raise RuntimeError("No se pudo guardar la imagen del intento.")
@@ -321,13 +327,8 @@ def save_frame_image(frame, prefix="frame"):
 
 
 def calculate_angle(a, b, c):
-    ang = math.degrees(
-        math.atan2(c[1] - b[1], c[0] - b[0]) - math.atan2(a[1] - b[1], a[0] - b[0])
-    )
-    ang = abs(ang)
-    if ang > 180:
-        ang = 360 - ang
-    return ang
+    # Convención 2D histórica del proyecto; la implementación vive en pose_quality.
+    return angle_2d(a, b, c)
 
 
 def get_pose_landmarker():
@@ -342,17 +343,61 @@ def get_pose_landmarker():
             POSE_LANDMARKER_ERROR = "Análisis automático no disponible en este momento."
             raise RuntimeError(POSE_LANDMARKER_ERROR)
         # Inicializacion unica del modelo Tasks (modo VIDEO para timestamps por frame).
-        options = vision.PoseLandmarkerOptions(
-            base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL_PATH),
-            running_mode=vision.RunningMode.VIDEO,
-            num_poses=POSE_MAX_PEOPLE,
-            min_pose_detection_confidence=POSE_DETECTION_CONFIDENCE,
-            min_pose_presence_confidence=POSE_DETECTION_CONFIDENCE,
-            min_tracking_confidence=0.5,
-            output_segmentation_masks=False,
-        )
-        POSE_LANDMARKER = vision.PoseLandmarker.create_from_options(options)
+        POSE_LANDMARKER = create_pose_landmarker()
         return POSE_LANDMARKER
+
+
+def create_pose_landmarker():
+    """Crea una instancia nueva del PoseLandmarker (modo VIDEO)."""
+    if not os.path.exists(POSE_LANDMARKER_MODEL_PATH):
+        pose_logger.error("No se encontró el modelo de pose en %s", POSE_LANDMARKER_MODEL_PATH)
+        raise RuntimeError("Análisis automático no disponible en este momento.")
+    options = vision.PoseLandmarkerOptions(
+        base_options=mp_python.BaseOptions(model_asset_path=POSE_LANDMARKER_MODEL_PATH),
+        running_mode=vision.RunningMode.VIDEO,
+        num_poses=POSE_MAX_PEOPLE,
+        min_pose_detection_confidence=POSE_DETECTION_CONFIDENCE,
+        min_pose_presence_confidence=POSE_DETECTION_CONFIDENCE,
+        min_tracking_confidence=0.5,
+        output_segmentation_masks=False,
+    )
+    landmarker = vision.PoseLandmarker.create_from_options(options)
+    pose_logger.info("PoseLandmarker cargado: modelo %s (%s)", POSE_MODEL_VARIANT, POSE_LANDMARKER_MODEL_PATH)
+    return landmarker
+
+
+class StreamPoseDetector:
+    """Detector de un stream o video.
+
+    Por defecto usa la instancia compartida (un candado global la turna entre streams).
+    Con POSE_LANDMARKER_PER_STREAM=1 crea su propia instancia: los streams ya no se
+    bloquean entre sí, a cambio de cargar el modelo una vez por stream."""
+
+    def __init__(self, dedicated=None):
+        self.dedicated = vision_config.POSE_LANDMARKER_PER_STREAM if dedicated is None else dedicated
+        self.landmarker = None
+        self.last_ms = 0
+
+    def detect(self, frame_bgr, timestamp_ms):
+        if not self.dedicated:
+            return detect_pose_from_frame(frame_bgr, timestamp_ms)
+        if self.landmarker is None:
+            self.landmarker = create_pose_landmarker()
+        rgb_frame = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+        self.last_ms = max(int(timestamp_ms), self.last_ms + 1)
+        try:
+            return self.landmarker.detect_for_video(mp_image, self.last_ms)
+        except ValueError as exc:
+            raise RuntimeError(f"PoseLandmarker rechazó el frame: {exc}") from exc
+
+    def close(self):
+        if self.landmarker is not None:
+            try:
+                self.landmarker.close()
+            except Exception:  # noqa: BLE001 - cerrar nunca debe romper el stream
+                pose_logger.exception("No se pudo cerrar el PoseLandmarker del stream")
+            self.landmarker = None
 
 
 def next_pose_timestamp(timestamp_ms):
@@ -382,6 +427,17 @@ def get_primary_landmarks(pose_result, tracker=None):
     if tracker:
         return tracker.select(pose_result.pose_landmarks)
     return pose_result.pose_landmarks[0]
+
+
+def get_world_landmarks(pose_result, landmarks):
+    """Coordenadas 3D de mundo de la misma persona que ``landmarks``, si existen."""
+    if landmarks is None:
+        return None
+    world = getattr(pose_result, "pose_world_landmarks", None) or []
+    for index, candidate in enumerate(getattr(pose_result, "pose_landmarks", None) or []):
+        if candidate is landmarks:
+            return world[index] if index < len(world) else None
+    return None
 
 
 def get_landmark_xy(landmarks, idx, min_visibility=0.35):
@@ -425,7 +481,7 @@ def update_attempt_metrics(metrics, current):
         metrics["hip_max"] = hip if metrics["hip_max"] is None else max(metrics["hip_max"], hip)
 
 
-SQUAT_MAX_KNEE = 100
+# SQUAT_MAX_KNEE (100°) se importa de squat_rules para que haya una sola definición.
 BENCH_MAX_ELBOW = 110
 DEADLIFT_MIN_HIP = 165
 
@@ -726,7 +782,16 @@ def save_lift_event_db(athlete_id, lift_type, event_type, image_path, result, re
         conn.commit()
 
 
+# Frecuencia de análisis de videos subidos: suficiente para seguir las fases sin procesar
+# cada frame de un video a 60 FPS.
+VIDEO_ANALYSIS_FPS = float(os.environ.get("VIDEO_ANALYSIS_FPS", "15"))
+
+
 def analyze_attempt(video_path, lift_type):
+    """Analiza un video subido con el mismo procesamiento que el modo en vivo:
+    validación y filtrado de landmarks, timestamps reales del video y, en sentadilla,
+    la máquina de estados. Banca y peso muerto conservan sus criterios (explain_lift_metrics)
+    pero con extremos robustos en lugar del valor de un solo frame."""
     abs_video_path = os.path.join(os.path.dirname(__file__), video_path.lstrip("/"))
     cap = cv2.VideoCapture(abs_video_path)
     if not cap.isOpened():
@@ -737,41 +802,69 @@ def analyze_attempt(video_path, lift_type):
             "image_path": None,
         }
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-    sample_every = max(1, total_frames // 20) if total_frames else 5
+    video_fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    stride = max(1, int(round(video_fps / VIDEO_ANALYSIS_FPS)))
+    process_max_width = vision_config.CameraConfig.from_env().process_max_width
     frame_index = 0
-    metrics = {"knee_min": None, "hip_min": None, "elbow_min": None, "hip_max": None}
+    extremes = {
+        "knee_min": StableExtremum("min"), "hip_min": StableExtremum("min"),
+        "elbow_min": StableExtremum("min"), "hip_max": StableExtremum("max"),
+    }
+    sources = {"knee_min": "knee_angle", "hip_min": "hip_angle", "elbow_min": "elbow_angle",
+               "hip_max": "hip_angle"}
     key_frame = None
     tracker = SubjectTracker(lost_after_frames=3)
-
+    processor = PoseFrameProcessor()
+    detector = StreamPoseDetector()
+    squat = SquatStateMachine() if lift_type == "Squat" else None
+    squat_result = None
     base_ts = int(time.monotonic() * 1000)
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        if frame_index % sample_every == 0:
-            timestamp_ms = base_ts + frame_index * 33
+
+    try:
+        while True:
+            ret, frame = cap.read()
+            if not ret:
+                break
+            if frame_index % stride:
+                frame_index += 1
+                continue
+            # Tiempo real del video (no un intervalo supuesto de 33 ms).
+            position_ms = cap.get(cv2.CAP_PROP_POS_MSEC) or frame_index * 1000.0 / video_fps
+            frame_index += 1
+            frame = vision_config.resize_for_processing(frame, process_max_width)
             try:
-                result = detect_pose_from_frame(frame, timestamp_ms)
+                result = detector.detect(frame, base_ts + int(position_ms))
             except RuntimeError as exc:
-                print(f"PoseLandmarker error en analyze_attempt: {exc}")
-                cap.release()
+                pose_logger.error("PoseLandmarker error en analyze_attempt: %s", exc)
                 return {
                     "ai_result": "Nulo",
                     "fail_reason": "Análisis automático no disponible en este momento.",
                     "body_angles": {},
                     "image_path": None,
                 }
-            landmarks = get_primary_landmarks(result, tracker)
-            if landmarks:
-                frame_metrics = build_pose_metrics(landmarks)
-                update_attempt_metrics(metrics, frame_metrics)
-                if key_frame is None:
-                    key_frame = draw_pose_overlay(frame.copy(), landmarks, frame_metrics)
+            raw = get_primary_landmarks(result, tracker)
+            processed = processor.process(raw, get_world_landmarks(result, raw), t=position_ms / 1000.0,
+                                          side="auto" if squat else "left")
+            if processed is None:
+                continue
+            frame_metrics = processed.angles
+            for key, extremum in extremes.items():
+                extremum.add(frame_metrics.get(sources[key]))
+            if squat and not squat.finished:
+                previous_min = squat.depth.value
+                squat_result = squat.update(frame_metrics, int(position_ms))
+                deeper = squat.depth.value is not None and (previous_min is None or squat.depth.value < previous_min)
+                if deeper or key_frame is None:
+                    key_frame = draw_pose_overlay(frame.copy(), processed.landmarks, frame_metrics)
+            elif key_frame is None:
+                key_frame = draw_pose_overlay(frame.copy(), processed.landmarks, frame_metrics)
+    finally:
+        cap.release()
+        detector.close()
 
-        frame_index += 1
-
-    cap.release()
+    metrics = {key: extremum.value for key, extremum in extremes.items()}
+    metrics["valid_samples"] = {key: extremum.samples for key, extremum in extremes.items()}
+    metrics["quality"] = processor.stats.summary()
 
     if key_frame is None:
         return {
@@ -783,7 +876,19 @@ def analyze_attempt(video_path, lift_type):
 
     image_path = save_frame_image(key_frame, "attempt")
 
-    ai_result, fail_reason = explain_lift_metrics(lift_type, metrics)
+    if squat:
+        metrics["knee_min"] = squat.depth.value
+        if squat_result is not None and squat_result.status in {"VALIDO", "NO_VALIDO"}:
+            ai_result = "Bueno" if squat_result.status == "VALIDO" else "Nulo"
+            fail_reason = squat_result.reason
+            metrics["evaluable"] = squat.evaluable
+        else:
+            # El video terminó sin volver a la posición de pie.
+            ai_result, fail_reason = "Nulo", "La sentadilla no terminó con el bloqueo (de pie) dentro del video."
+            metrics["evaluable"] = squat.depth.value is not None
+        metrics["phase"] = squat.phase.value
+    else:
+        ai_result, fail_reason = explain_lift_metrics(lift_type, metrics)
     return {
         "ai_result": ai_result,
         "fail_reason": fail_reason,
@@ -792,48 +897,16 @@ def analyze_attempt(video_path, lift_type):
     }
 
 
-CAMERA_DEVICE_PRIORITY = [
-    "/dev/video2",
-    "/dev/video3",
-    "/dev/video0",
-    "/dev/video1",
-]
-
-
-def _normalize_camera_candidates(preferred=None):
-    candidates = []
-    if isinstance(preferred, str) and preferred.startswith("/dev/video"):
-        candidates.append(preferred)
-    for device_path in CAMERA_DEVICE_PRIORITY:
-        if device_path not in candidates:
-            candidates.append(device_path)
-    return candidates
+CAMERA_DEVICE_PRIORITY = vision_config.LINUX_DEVICE_PRIORITY
 
 
 def open_camera(preferred=None):
-    candidates = _normalize_camera_candidates(preferred)
-    errors = []
+    """Abre la cámara según la configuración (CAMERA_* en vision_config). Devuelve el VideoCapture."""
+    return open_camera_with_info(preferred)[0]
 
-    for device_path in candidates:
-        if not os.path.exists(device_path):
-            errors.append(f"{device_path}: no existe")
-            continue
 
-        cap = cv2.VideoCapture(device_path, cv2.CAP_V4L2)
-        if not cap.isOpened():
-            errors.append(f"{device_path}: no abre con V4L2")
-            cap.release()
-            continue
-
-        ok, frame = cap.read()
-        if ok and frame is not None and frame.size > 0:
-            print(f"[camera] Usando {device_path} con backend V4L2")
-            return cap
-
-        errors.append(f"{device_path}: abre pero no entrega frames validos")
-        cap.release()
-
-    raise RuntimeError("No se pudo abrir ninguna camara disponible. " + " | ".join(errors))
+def open_camera_with_info(preferred=None):
+    return vision_config.open_camera(preferred)
 
 
 def get_camera(preferred=None):
@@ -1212,10 +1285,22 @@ def publish_pose_result(owner, **values):
         LATEST_POSE_RESULTS[owner] = {**EMPTY_POSE_RESULT, "updated_at": time.time(), **values}
 
 
+def _angles_3d_summary(processed):
+    """Ángulos 3D estimados y su diferencia con los 2D, solo como referencia comparativa."""
+    if processed is None or processed.world_landmarks is None:
+        return {}
+    return {
+        "angles_3d": {name: processed.angles.get(f"{name}_3d")
+                      for name in ("knee_angle", "hip_angle", "elbow_angle", "shoulder_angle")},
+        "angle_diff_2d_3d": processed.angle_diffs,
+    }
+
+
 def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, view=None, recording=None, owner=None):
     try:
-        cap = open_camera(camera_index)
+        cap, camera_info = open_camera_with_info(camera_index)
     except RuntimeError as exc:
+        pose_logger.warning("No se pudo abrir la cámara: %s", exc)
         if recording:
             recording.finish(reason="No se pudo abrir la cámara")
         publish_pose_result(
@@ -1224,20 +1309,25 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
         )
         return
 
-    frame_idx = 0
-    base_ts = int(time.monotonic() * 1000)
-    metrics_min = {"knee_min": None, "hip_min": None, "elbow_min": None, "hip_max": None}
+    process_max_width = vision_config.CameraConfig.from_env().process_max_width
+    timer = vision_config.StreamTimer()
+    detector = StreamPoseDetector()
+    processor = PoseFrameProcessor()
     deadlift_state = DeadliftState()
     bench_state = BenchStateMachine(view=view or "frontal")
+    squat_state = SquatStateMachine()
     tracker = SubjectTracker(lift_type=lift_type)
+    was_locked = False
     requirement_met_at = None
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
+                pose_logger.warning("La cámara dejó de entregar frames; se cierra el stream.")
                 break
-            timestamp_ms = base_ts + frame_idx * 33
-            frame_idx += 1
+            # Timestamp real de captura (no se asume que la cámara mantenga 30 FPS).
+            t_capture, timestamp_ms = timer.capture()
+            frame = vision_config.resize_for_processing(frame, process_max_width)
             has_pose = False
             metrics = {"knee_angle": None, "hip_angle": None, "elbow_angle": None}
             landmark_data = []
@@ -1254,14 +1344,25 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                 else:
                     tracker.request_target(*target)
             try:
-                pose_result = detect_pose_from_frame(frame, timestamp_ms)
-                landmarks = get_primary_landmarks(pose_result, tracker)
+                pose_result = detector.detect(frame, timestamp_ms)
+                raw_landmarks = get_primary_landmarks(pose_result, tracker)
+                # Persona nueva (o elegida a mano): los filtros no deben arrastrar a la anterior.
+                if tracker.locked and (not was_locked or has_request):
+                    processor.reset()
+                was_locked = tracker.locked
                 # Las demás personas se dibujan en gris para que se vea a quién se sigue.
                 for other in tracker.last_candidates:
-                    if other is not landmarks:
+                    if other is not raw_landmarks:
                         draw_other_person(frame, other)
-                if landmarks:
+                processed = processor.process(
+                    raw_landmarks, get_world_landmarks(pose_result, raw_landmarks), t=t_capture,
+                    side="auto" if lift_type == "Squat" else "left",
+                )
+                if processed:
                     has_pose = True
+                    # Landmarks validados y filtrados: los no confiables llegan con visibilidad 0.
+                    landmarks = processed.landmarks
+                    landmark_data = serialize_landmarks(landmarks)
                     if lift_type == "Deadlift":
                         deadlift_result = evaluate_deadlift(landmarks, timestamp_ms, deadlift_state)
                         metrics = deadlift_result.metrics
@@ -1305,12 +1406,22 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                             "Bueno" if bench_result.status == "VALIDO"
                             else "Nulo" if bench_result.status == "NO_VALIDO" else None
                         )
+                    elif lift_type == "Squat":
+                        squat_result = squat_state.update(processed.angles, timestamp_ms)
+                        metrics = squat_result.metrics
+                        reason = squat_result.reason
+                        overlay_info = {
+                            "exercise": "Squat",
+                            "phase": squat_result.phase.value,
+                            "status": squat_result.status,
+                        }
+                        result_label = (
+                            "Bueno" if squat_result.status == "VALIDO"
+                            else "Nulo" if squat_result.status == "NO_VALIDO" else None
+                        )
                     else:
-                        metrics = build_pose_metrics(landmarks)
-                        landmark_data = serialize_landmarks(landmarks)
-                        update_attempt_metrics(metrics_min, metrics)
-                        if lift_type in {"Squat", "Bench", "Deadlift"}:
-                            result_label = evaluate_lift_metrics(lift_type, metrics_min)
+                        metrics = dict(processed.angles)
+                    metrics = {**metrics, **_angles_3d_summary(processed)}
                     frame = draw_pose_overlay(
                         frame, landmarks, metrics, result_label=result_label, overlay_info=overlay_info,
                         show_text=False,
@@ -1322,7 +1433,7 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                     if requirement_met_at is not None and now - requirement_met_at <= REQUIREMENT_BAR_HOLD_SECONDS:
                         frame = draw_requirement_bar(frame, landmarks, lift_type)
             except RuntimeError as exc:
-                print(f"PoseLandmarker error en realtime_pose_stream: {exc}")
+                pose_logger.error("PoseLandmarker error en realtime_pose_stream: %s", exc)
                 pose_error = "Análisis automático no disponible en este momento."
 
             if recording:
@@ -1334,6 +1445,9 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                 saved_result = recording.snapshot().get("result")
                 result_label = saved_result["ai_result"] if saved_result and recording.mode == "automatic" else None
 
+            ret, jpg = cv2.imencode(".jpg", frame)
+            timer.processed(t_capture)
+
             # Estado por usuario para consultas JSON en /api/pose/latest.
             publish_pose_result(
                 owner, timestamp_ms=timestamp_ms, has_pose=has_pose, body_angles=metrics,
@@ -1343,9 +1457,10 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
                 result=result_label, error=pose_error,
                 people=len(tracker.last_candidates), manual_target=tracker.manual,
                 tracking=tracker.locked,
+                performance={**timer.summary(), "camera": camera_info, "model": POSE_MODEL_VARIANT},
+                quality=processor.stats.summary(),
             )
 
-            ret, jpg = cv2.imencode(".jpg", frame)
             if not ret:
                 continue
             yield (
@@ -1354,6 +1469,8 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
             )
     finally:
         cap.release()
+        detector.close()
+        pose_logger.info("Stream cerrado: %s; calidad: %s", timer.summary(), processor.stats.summary())
         if recording:
             recording.finish(reason="La cámara se detuvo antes de completar la grabación")
 

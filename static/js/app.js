@@ -181,6 +181,7 @@ const poseTargetAuto = document.getElementById("poseTargetAuto");
 let poseTargetPending = false;
 const poseLabels = {
   SETUP: "Preparación", PULL: "Ascenso", LOCKOUT: "Bloqueo", DOWN: "Descenso",
+  STANDING: "De pie", DESCENDING: "Descenso", BOTTOM_POSITION: "Posición inferior", ASCENDING: "Ascenso",
   IDLE: "En espera", UNRACK: "Salida del soporte", DESCENT: "Descenso",
   CHEST: "Pausa en el pecho", ASCENT: "Ascenso", RACK: "Regreso al soporte",
   END: "Finalizado", VALIDO: "Válido", NO_VALIDO: "No válido", PENDIENTE: "Pendiente",

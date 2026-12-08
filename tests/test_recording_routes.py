@@ -3,6 +3,7 @@ import sqlite3
 from contextlib import closing
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 os.environ.setdefault("MPLCONFIGDIR", "/tmp/unifinalproject-test-matplotlib")
@@ -12,6 +13,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import main
+from pose_quality import QualityStats
 
 
 class RecordingRouteTests(unittest.TestCase):
@@ -107,7 +109,9 @@ class RecordingRouteTests(unittest.TestCase):
 
     def test_stream_records_automatic_attempt_and_releases_camera(self):
         recording_id = self.create("automatic", "Squat").json["id"]
-        readings = [(175, 175)] * 3 + [(140, 140)] * 3 + [(85, 90)] + [(175, 175)] * 3
+        # Sentadilla completa: de pie, descenso, fondo sostenido (no un solo frame), ascenso y bloqueo.
+        readings = ([(175, 175)] * 3 + [(140, 140)] * 3 + [(120, 120)] * 2 + [(85, 90)] * 4
+                    + [(120, 125)] * 3 + [(175, 175)] * 4)
 
         class Camera:
             def __init__(self):
@@ -121,11 +125,22 @@ class RecordingRouteTests(unittest.TestCase):
 
         camera = Camera()
         metrics = iter({"knee_angle": knee, "hip_angle": hip, "elbow_angle": None} for knee, hip in readings)
-        with patch.object(main, "open_camera", return_value=camera), \
+
+        class Processor:
+            """Sustituye la validación/filtrado: entrega los ángulos de `readings`."""
+            def __init__(self):
+                self.stats = QualityStats()
+            def reset(self):
+                pass
+            def process(self, landmarks, world=None, t=None, side="auto"):
+                return SimpleNamespace(landmarks=landmarks, world_landmarks=None,
+                                       angles=next(metrics), angle_diffs={})
+
+        with patch.object(main, "open_camera_with_info", return_value=(camera, {})), \
              patch.object(main, "detect_pose_from_frame", return_value=object()), \
              patch.object(main, "get_primary_landmarks", return_value=[object()]), \
              patch.object(main, "serialize_landmarks", return_value=[]), \
-             patch.object(main, "build_pose_metrics", side_effect=lambda _: next(metrics)), \
+             patch.object(main, "PoseFrameProcessor", Processor), \
              patch.object(main, "draw_pose_overlay", side_effect=lambda frame, *args, **kwargs: frame), \
              patch.object(main, "draw_requirement_bar", side_effect=lambda frame, *args, **kwargs: frame):
             with self.client.get(f"/pose/stream?recording_id={recording_id}") as response:
