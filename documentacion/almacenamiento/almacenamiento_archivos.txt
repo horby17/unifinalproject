@@ -19,14 +19,11 @@ Carpeta donde se almacenan imagenes generadas durante el procesamiento de intent
 frames/
 Carpeta donde se guardan evidencias del analisis en tiempo real, como imagenes de fallos, lockout y archivos JSON asociados.
 
-frames/repetitions_log.csv
-Archivo de registro presente en el proyecto y asociado al modulo auxiliar de evaluacion de repeticiones de squat.
-
 bench_rules.py
 Archivo relacionado indirectamente con almacenamiento, ya que sus eventos pueden generar evidencias visuales y registros persistidos en lift_events.
 
 deadlift_rules.py
 Archivo relacionado indirectamente con almacenamiento, ya que sus eventos pueden generar evidencias visuales y registros persistidos en lift_events.
 
-powerlifting_rules/exercise_rules.py
-Modulo auxiliar que incluye logica para registrar repeticiones validas en archivos dentro de la carpeta frames.
+squat_rules.py
+Archivo relacionado indirectamente con almacenamiento, ya que sus eventos de sentadilla pueden generar evidencias visuales y registros persistidos en lift_events.

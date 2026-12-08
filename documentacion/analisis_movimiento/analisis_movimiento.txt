@@ -28,8 +28,8 @@ Los archivos identificados como parte del segmento de analisis de movimiento son
 - `main.py`: contiene la inicializacion del detector de pose, el procesamiento de frames, el calculo de angulos basicos, la evaluacion simplificada de ejercicios y el flujo de streaming en tiempo real.
 - `bench_rules.py`: contiene la maquina de estados utilizada para evaluar bench press en tiempo real.
 - `deadlift_rules.py`: contiene la maquina de estados utilizada para evaluar deadlift en tiempo real.
-- `powerlifting_rules/exercise_rules.py`: contiene una logica de evaluacion para squat basada en fases, pero actualmente no esta conectada al flujo principal del backend.
-- `powerlifting_rules/pose_utils.py`: contiene utilidades para pose estimation y dibujo de landmarks; existe como modulo auxiliar no integrado al flujo principal actual.
+- `squat_rules.py`: maquina de estados de sentadilla integrada en `main.py` y `recording_engine.py`.
+- `pose_quality.py`: filtrado, validacion de landmarks y calculo de angulos usados por el flujo principal.
 - `models/pose_landmarker_full.task`: modelo de inferencia necesario para la deteccion de pose.
 - `frames/`: directorio donde se almacenan evidencias de eventos detectados, como bloqueos, fallos y archivos JSON asociados.
 
@@ -68,7 +68,7 @@ En el flujo principal actual, la sentadilla se evalua mediante una regla simplif
 
 Esta logica se aplica tanto en el analisis de intentos almacenados como en parte del flujo de evaluacion en tiempo real. No se observa en `main.py` una maquina de estados especializada para squat equivalente a las de bench y deadlift.
 
-Sin embargo, el proyecto contiene `powerlifting_rules/exercise_rules.py`, donde existe una clase `PowerliftingJudge` con una logica mas estructurada para squat. Esa implementacion identifica fases como bajada, punto mas bajo, subida y bloqueo final, y considera fallo por ausencia de bloqueo o por nueva bajada durante el ascenso. Aun asi, dicho modulo no esta integrado al backend principal actual, por lo que debe considerarse funcionalidad auxiliar o en desarrollo.
+Actualmente la sentadilla se evalua con la maquina de estados de `squat_rules.py` (STANDING, DESCENDING, BOTTOM_POSITION, ASCENDING, LOCKOUT), que conserva el mismo criterio de profundidad de 100 grados.
 
 6.2 Bench press
 
@@ -147,8 +147,6 @@ Del analisis del codigo real se identifican las siguientes observaciones y limit
 - Solo se analiza una pose por cuadro (`num_poses=1`), por lo que el sistema no esta preparado para multiples atletas simultaneos.
 - El calculo angular principal se apoya sobre landmarks del lado izquierdo del cuerpo en el flujo general de `main.py`, lo que puede limitar robustez si ese lado no es visible con claridad.
 - La evaluacion de squat en el backend activo es mas simple que la de bench y deadlift. No posee una maquina de estados integrada en el flujo principal.
-- Existe una implementacion auxiliar para squat en `powerlifting_rules/exercise_rules.py`, pero actualmente no se usa desde `main.py`. Esto sugiere una funcionalidad parcial o pendiente de integracion.
-- Tambien existe un modulo auxiliar `powerlifting_rules/pose_utils.py` con su propia abstraccion de pose estimation, pero no esta conectado al flujo principal del servidor.
 - El analisis de video almacenado en `analyze_attempt()` usa muestreo de cuadros, no procesamiento completo cuadro por cuadro, lo cual reduce costo computacional pero puede omitir detalles intermedios del movimiento.
 - Los umbrales tecnicos son heuristicas definidas manualmente. No se observa un proceso de calibracion automatica ni un modelo entrenado especificamente para clasificar la validez de cada levantamiento.
 - El sistema depende de la correcta disponibilidad del modelo `.task` y de la calidad de la visibilidad de los landmarks detectados.

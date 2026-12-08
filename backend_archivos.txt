@@ -7,11 +7,14 @@ Módulo de lógica para peso muerto. Implementa una máquina de estados que dete
 bench_rules.py
 Módulo de lógica para press de banca. Implementa una máquina de estados con fases como unrack, descenso, pausa, ascenso, bloqueo y rack.
 
-powerlifting_rules/exercise_rules.py
-Módulo auxiliar con lógica para evaluar sentadilla. Está presente en el proyecto, pero no se encontró conectado al flujo principal definido en main.py.
+squat_rules.py
+Módulo de lógica para sentadilla. Implementa una máquina de estados con fases de pie, descenso, posición baja, ascenso y bloqueo.
 
-powerlifting_rules/pose_utils.py
-Conjunto de utilidades para detección de pose, cálculo de ángulos y dibujo de landmarks. Existe como apoyo técnico, pero no se usa directamente en el backend principal actual.
+pose_quality.py
+Filtrado One Euro, validación de landmarks y cálculo de ángulos 2D/3D.
+
+vision_config.py
+Selección del modelo de pose y configuración de cámara.
 
 data/app.db
 Base de datos SQLite del sistema. Contiene las tablas users, athletes, attempts, lift_events y athlete_audit.

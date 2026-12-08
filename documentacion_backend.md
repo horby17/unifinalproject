@@ -36,8 +36,8 @@ El backend está concentrado principalmente en los siguientes archivos:
 - `main.py`: archivo central del servidor Flask. Contiene configuración global, modelos ORM, inicialización de base de datos, autenticación, rutas web, endpoints JSON, streaming de cámara y análisis de intentos.
 - `deadlift_rules.py`: implementa una máquina de estados para evaluar la ejecución del peso muerto en tiempo real.
 - `bench_rules.py`: implementa una máquina de estados para evaluar la secuencia técnica del press de banca en tiempo real.
-- `powerlifting_rules/exercise_rules.py`: módulo auxiliar con lógica orientada a sentadilla; existe en el proyecto, pero no se encuentra integrado al flujo principal de `main.py`.
-- `powerlifting_rules/pose_utils.py`: utilidades de detección de pose y cálculo de ángulos; también existe como módulo auxiliar, pero actualmente no es utilizado por el backend principal.
+- `squat_rules.py`: máquina de estados de sentadilla usada por `main.py` y `recording_engine.py`.
+- `pose_quality.py`, `vision_config.py` y `pose_tracking.py`: filtrado y validación de landmarks, configuración de modelo/cámara y seguimiento del atleta.
 - `requirements.txt`: lista de dependencias del entorno backend.
 - `data/app.db`: base de datos SQLite utilizada por el sistema.
 - `diagrama.er`: diagrama entidad-relación del proyecto, útil como referencia documental del diseño de datos.
@@ -98,8 +98,6 @@ El archivo `main.py` importa y utiliza de forma activa:
 
 - `DeadliftState` y `evaluate_deadlift` desde `deadlift_rules.py`;
 - `BenchStateMachine` desde `bench_rules.py`.
-
-En cambio, los archivos bajo `powerlifting_rules/` no están conectados actualmente al flujo principal del servidor. Esto indica que forman parte de una implementación auxiliar, experimental o anterior, pero no del backend efectivamente en ejecución según el código principal.
 
 ## 6. Relación del backend con la base de datos
 
@@ -179,7 +177,6 @@ Del análisis del proyecto real se desprenden las siguientes observaciones:
 - El proyecto mezcla SQLAlchemy y `sqlite3` directo. Técnicamente es válido, pero conviene unificar el acceso a datos para mantener consistencia.
 - Existen diferencias entre el diagrama ER, la base de datos real y los modelos ORM. Por ejemplo, en la base se observan columnas como `created_at`, mientras que los modelos ORM no siempre las representan.
 - La tabla `athlete_audit` existe en la base de datos, pero no se encontró funcionalidad activa que escriba o consulte esa información desde `main.py`.
-- Los módulos `powerlifting_rules/exercise_rules.py` y `powerlifting_rules/pose_utils.py` existen, pero no forman parte del flujo principal del backend actual. Deben considerarse componentes no integrados o pendientes de incorporación.
 - La evaluación de `Squat` en tiempo real se resuelve con una lógica angular simple en `main.py`, mientras que `Bench` y `Deadlift` sí poseen máquinas de estados especializadas.
 - La función `realtime_pose_stream()` también asume múltiples responsabilidades: captura de cámara, inferencia de pose, decisión técnica, persistencia de eventos y generación de frames para streaming.
 - El sistema depende de la disponibilidad de un modelo `.task` de MediaPipe en la carpeta `models/` y de dispositivos de cámara accesibles en rutas como `/dev/video0`, `/dev/video1`, `/dev/video2` o `/dev/video3`.

@@ -14,10 +14,8 @@ Del analisis de la estructura real del proyecto, la interfaz se construye princi
 - Jinja2, empleado para renderizar las vistas desde Flask e insertar datos dinamicos provenientes del backend.
 - CSS, a traves de hojas de estilo ya compiladas y recursos visuales de plantilla.
 - JavaScript, utilizado para la interaccion del lado del cliente en la vista de camara.
-- Alpine.js, incorporado de forma implícita a traves de `static/tailadmin/bundle.js`, para estados sencillos de interfaz como tema oscuro y comportamiento del menu lateral.
-- TailAdmin, como base visual del panel administrativo, usando principalmente `static/tailadmin/style.css` y `static/tailadmin/bundle.js`.
-
-Ademas, existe una hoja de estilo propia en `static/css/styles.css`, asociada a `templates/index.html`. Sin embargo, esta vista no forma parte del flujo principal autenticado actualmente, por lo que puede interpretarse como una interfaz previa, alternativa o de demostracion.
+- Alpine.js, incorporado de forma implícita a traves de `static/vendor/ui/bundle.js`, para estados sencillos de interfaz como tema oscuro y comportamiento del menu lateral.
+- Una hoja de estilos y un paquete JavaScript compilados (basados en Tailwind CSS) como base visual del panel administrativo, ubicados en `static/vendor/ui/style.css` y `static/vendor/ui/bundle.js`.
 
 3. Estructura general de navegacion
 
@@ -70,10 +68,6 @@ Es la vista destinada al registro de atletas. Contiene un formulario amplio con 
 4.6 `settings.html`
 
 Es una vista simple de configuracion. Actualmente su contenido es informativo y no presenta controles funcionales complejos dentro de la interfaz.
-
-4.7 `index.html`
-
-Existe una pagina `templates/index.html` que muestra una interfaz distinta, mas cercana a una demostracion inicial con video, canvas y una navegacion simple. No obstante, no forma parte del flujo principal autenticado basado en `base.html`, por lo que debe considerarse una vista residual, preliminar o no integrada al diseno principal actual.
 
 5. Formularios y componentes importantes
 
@@ -139,11 +133,9 @@ Desde el punto de vista visual y organizativo, la interfaz presenta las siguient
 - Los formularios presentan validaciones y mensajes visibles dentro de la propia interfaz.
 - La organizacion visual se apoya en componentes tipo tarjeta, tablas, selectores y botones con estilos coherentes.
 - La vista `settings.html` existe pero actualmente es minima, por lo que su desarrollo puede considerarse parcial.
-- La presencia de `templates/index.html` y `static/css/styles.css` sugiere una etapa anterior o una interfaz de prueba que no coincide completamente con el panel principal actual.
-- El proyecto incluye multiples archivos HTML dentro de `static/tailadmin/`, pero estos corresponden a recursos de plantilla y no a vistas funcionales propias del sistema enlazadas desde Flask.
 
 Conclusion tecnica
 
-La interfaz de usuario del proyecto esta construida principalmente mediante plantillas HTML renderizadas por Flask, apoyadas en recursos visuales de TailAdmin y un comportamiento JavaScript ligero para la vista operativa de camara. Su estructura actual responde al modelo de panel administrativo, con una navegacion clara, vistas diferenciadas por contexto y una integracion directa con el backend.
+La interfaz de usuario del proyecto esta construida principalmente mediante plantillas HTML renderizadas por Flask, apoyadas en una hoja de estilos basada en Tailwind CSS y un comportamiento JavaScript ligero para la vista operativa de camara. Su estructura actual responde al modelo de panel administrativo, con una navegacion clara, vistas diferenciadas por contexto y una integracion directa con el backend.
 
-El analisis del proyecto muestra una interfaz funcional y organizada para el flujo principal del sistema, aunque todavia existen elementos parciales o residuales, como la vista `index.html` y la seccion de configuracion. Aun asi, la implementacion actual proporciona una base adecuada para la operacion del sistema y su documentacion tecnica.
+El analisis del proyecto muestra una interfaz funcional y organizada para el flujo principal del sistema, aunque todavia existen elementos parciales o por completar, como la seccion de configuracion. Aun asi, la implementacion actual proporciona una base adecuada para la operacion del sistema y su documentacion tecnica.

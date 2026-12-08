@@ -7,11 +7,17 @@ Implementa la maquina de estados para bench press. Define fases del movimiento, 
 deadlift_rules.py
 Implementa la maquina de estados para deadlift. Evalua setup, tiron, bloqueo y descenso mediante angulos de rodilla y cadera, ademas de registrar fallos por ausencia de bloqueo completo.
 
-powerlifting_rules/exercise_rules.py
-Modulo auxiliar con logica para squat basada en fases del movimiento. Existe en el proyecto, pero no esta integrado al flujo principal del backend actual.
+squat_rules.py
+Implementa la maquina de estados para sentadilla (de pie, descenso, posicion baja, ascenso y bloqueo) con el criterio de profundidad de rodilla.
 
-powerlifting_rules/pose_utils.py
-Modulo auxiliar con una abstraccion de estimacion de pose y utilidades para dibujo de landmarks y calculo angular. Actualmente no se usa desde `main.py`.
+pose_quality.py
+Filtrado One Euro de landmarks, validacion por visibilidad y presencia, calculo de angulos 2D/3D y minimos robustos.
+
+vision_config.py
+Seleccion del modelo de pose y configuracion de camara, resolucion y marcas de tiempo reales.
+
+pose_tracking.py
+Seguimiento del atleta objetivo cuando hay varias personas en escena.
 
 models/pose_landmarker_full.task
 Modelo de MediaPipe utilizado para la deteccion de pose humana.

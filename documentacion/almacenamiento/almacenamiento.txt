@@ -154,7 +154,6 @@ Los archivos y rutas mas relevantes dentro de este segmento son los siguientes:
 - `uploads/attempts/videos/`: almacenamiento de videos cargados por el usuario para analisis de intentos.
 - `uploads/attempts/images/`: almacenamiento de imagenes asociadas a intentos procesados.
 - `frames/`: almacenamiento de evidencias del analisis en tiempo real, incluyendo imagenes y archivos JSON.
-- `frames/repetitions_log.csv`: archivo adicional presente en el proyecto, asociado al modulo auxiliar de squat en `powerlifting_rules/exercise_rules.py`.
 
 Tambien resultan relevantes estas constantes de configuracion detectadas en `main.py`:
 
