@@ -221,3 +221,56 @@ class NotASquatTests(unittest.TestCase):
             recording.process(frame, True, {"knee_angle": knee, "hip_angle": hip}, r.phase.value, r.status, r.reason)
         self.assertEqual(recording.state, "waiting")
         self.assertTrue(recording.ready)
+
+
+class ThighDepthTests(unittest.TestCase):
+    """La cadera tiene que bajar al nivel de la rodilla (muslo paralelo), no solo la rodilla."""
+
+    def run_squat(self, bottom_thigh):
+        machine = SquatStateMachine()
+        steps = ([(175, 175, -85)] * 3 + [(140, 140, -50)] * 2 + [(90, 90, bottom_thigh)] * 4
+                 + [(140, 140, -50)] * 2 + [(175, 175, -85)] * 4)
+        events = []
+        for i, (knee, hip, thigh) in enumerate(steps):
+            r = machine.update({"knee_angle": knee, "hip_angle": hip, "thigh_angle": thigh}, i * 100)
+            if r.event:
+                events.append(r.event)
+        return machine, events
+
+    def test_thigh_parallel_is_good(self):
+        machine, events = self.run_squat(-5)
+        self.assertEqual(events, ["start", "lockout"])
+        self.assertEqual(machine.status, "VALIDO")
+
+    def test_hip_above_knee_is_a_nulo_even_if_the_knee_angle_passes(self):
+        machine, events = self.run_squat(-35)
+        self.assertEqual(events, ["start", "fail"])
+        self.assertIn("la cadera quedó por encima de la rodilla", machine.reason)
+        self.assertIn("35°", machine.reason)
+
+    def test_without_thigh_measurement_the_knee_rule_still_decides(self):
+        machine, events = self.run_squat(None)
+        self.assertEqual(machine.status, "VALIDO")
+
+
+class ThighAngleTests(unittest.TestCase):
+    def test_angle_uses_the_standing_thigh_length(self):
+        import main
+        self.assertAlmostEqual(main.thigh_angle((0, -100), 100), -90)
+        self.assertAlmostEqual(main.thigh_angle((100, 0), 100), 0)
+        # De frente el muslo se ve corto al bajar: la cadera a la altura de la rodilla es paralelo.
+        self.assertAlmostEqual(main.thigh_angle((5, 0), 100), 0)
+        self.assertAlmostEqual(main.thigh_angle((80, -50), 100), -30, places=0)
+        self.assertIsNone(main.thigh_angle(None, 100))
+        self.assertIsNone(main.thigh_angle((10, 10), None))
+
+
+class DeepBendIsEvaluatedTests(unittest.TestCase):
+    def test_deep_bend_is_evaluated_even_if_the_other_knee_reads_straight(self):
+        machine = SquatStateMachine()
+        steps = ([(175, 175, 175)] * 3 + [(140, 140, 172)] * 2 + [(80, 90, 170)] * 4
+                 + [(140, 150, 172)] * 2 + [(175, 175, 175)] * 4)
+        events = [machine.update({"knee_angle": k, "hip_angle": h, "knee_angle_other": o}, i * 100).event
+                  for i, (k, h, o) in enumerate(steps)]
+        self.assertIn("lockout", events)
+        self.assertNotIn("discard", events)

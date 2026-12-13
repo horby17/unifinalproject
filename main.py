@@ -1,3 +1,4 @@
+import collections
 from datetime import datetime
 import json
 import logging
@@ -25,7 +26,7 @@ from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
 from pose_tracking import SubjectTracker
 from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d, compute_joint_angles
-from squat_rules import SQUAT_MAX_KNEE, SquatStateMachine
+from squat_rules import SQUAT_MAX_KNEE, THIGH_MIN_ANGLE, SquatStateMachine
 import vision_config
 
 pose_logger = logging.getLogger("evolution.pose")
@@ -664,7 +665,9 @@ def requirement_met(lift_type, metrics):
     """Indica si los ángulos de ESTE frame cumplen el requisito del levantamiento."""
     knee, hip, elbow = metrics.get("knee_angle"), metrics.get("hip_angle"), metrics.get("elbow_angle")
     if lift_type == "Squat":
-        return knee is not None and knee <= SQUAT_MAX_KNEE
+        thigh = metrics.get("thigh_angle")
+        return (knee is not None and knee <= SQUAT_MAX_KNEE
+                and (thigh is None or thigh >= THIGH_MIN_ANGLE))
     if lift_type == "Deadlift":
         return (hip is not None and hip >= DEADLIFT_MIN_HIP
                 and (knee is None or knee >= DEADLIFT_MIN_HIP))
@@ -1327,6 +1330,7 @@ class LivePoseSession:
         self.lock = threading.Lock()
         self.closed = False
         self.overlay = {}
+        self.thigh_lengths = collections.deque()   # (t, largo del muslo) de los últimos segundos
         self.max_seq = None        # último número de frame admitido (cámara del celular)
         self.processed_seq = None  # último número de frame analizado
 
@@ -1429,10 +1433,18 @@ class LivePoseSession:
                     other_side = "right" if angles.get("side") == "left" else "left"
                     if len(landmarks) > max(LEG_SIDES[1]):
                         angles["knee_angle_other"] = compute_joint_angles(landmarks, side=other_side).get("knee_angle")
+                        vector = thigh_vector(landmarks, angles.get("side"), frame.shape)
+                        if vector is not None:
+                            self.thigh_lengths.append((t_capture, math.hypot(*vector)))
+                        while self.thigh_lengths and t_capture - self.thigh_lengths[0][0] > THIGH_REFERENCE_SECONDS:
+                            self.thigh_lengths.popleft()
+                        reference = max((length for _, length in self.thigh_lengths), default=None)
+                        angles["thigh_angle"] = thigh_angle(vector, reference)
                     # Si las piernas no se ven completas (por ejemplo, la persona está pegada
                     # al celular), MediaPipe inventa rodillas y tobillos: no se usan.
                     if not legs_in_frame(landmarks):
-                        angles = {**angles, "knee_angle": None, "hip_angle": None, "knee_angle_other": None}
+                        angles = {**angles, "knee_angle": None, "hip_angle": None, "knee_angle_other": None,
+                                  "thigh_angle": None}
                     if self.recording is not None and self.recording.arming:
                         # Cuenta regresiva: lo que pase junto al celular no cuenta.
                         self.squat_state.reset()
@@ -1523,6 +1535,32 @@ def legs_in_frame(landmarks, min_visibility=0.5, bottom_margin=0.02):
     if len(landmarks) <= max(LEG_SIDES[1]):
         return True   # sin los puntos de las piernas no hay nada que filtrar
     return any(all(inside(landmarks[i]) for i in side) for side in LEG_SIDES)
+
+
+THIGH_REFERENCE_SECONDS = 4.0
+
+
+def thigh_vector(landmarks, side, shape, min_visibility=0.5):
+    """(dx, dy) de rodilla a cadera en píxeles, o None si no son confiables."""
+    hip_i, knee_i, _ = LEG_SIDES[1] if side == "right" else LEG_SIDES[0]
+    hip, knee = landmarks[hip_i], landmarks[knee_i]
+    if min(getattr(hip, "visibility", 1.0), getattr(knee, "visibility", 1.0)) < min_visibility:
+        return None
+    height, width = shape[:2]
+    return (hip.x - knee.x) * width, (hip.y - knee.y) * height
+
+
+def thigh_angle(vector, reference_length):
+    """Inclinación del muslo respecto a la horizontal, en grados.
+
+    0° = paralelo al suelo; positivo = la cadera está más abajo que la rodilla.
+    Se divide la diferencia de altura entre el largo del muslo medido de pie
+    (``reference_length``): así sirve aunque la cámara no esté de costado, cuando el
+    muslo se ve acortado al bajar."""
+    if vector is None or not reference_length or reference_length < 1:
+        return None
+    ratio = max(-1.0, min(1.0, vector[1] / reference_length))
+    return math.degrees(math.asin(ratio))
 
 
 PHASE_LABELS = {

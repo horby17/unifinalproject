@@ -22,6 +22,12 @@ from typing import Dict, Optional
 from pose_quality import StableExtremum
 
 SQUAT_MAX_KNEE = 100           # profundidad requerida (criterio existente)
+# Regla del powerlifting: la cadera debe bajar al nivel de la rodilla. Se mide como la
+# inclinación del muslo (cadera→rodilla) respecto a la horizontal en la imagen:
+# 0° = muslo paralelo al suelo, positivo = cadera por debajo de la rodilla.
+# Hace falta porque, si la cámara no está justo de costado, el ángulo de la rodilla se
+# ve más cerrado de lo que es y una media sentadilla pasaba los 100°.
+THIGH_MIN_ANGLE = -15.0          # margen: el punto de la cadera está algo más arriba que el pliegue
 UPRIGHT_KNEE = 165             # de pie / bloqueo (criterio existente de recording_engine)
 UPRIGHT_HIP = 155
 DESCENT_START_KNEE = 150       # inicio del movimiento (criterio existente de recording_engine)
@@ -44,6 +50,7 @@ MAX_MISSING_MS = 700
 # descartan sin resultado en vez de marcar Nulo.
 NOT_A_SQUAT_KNEE = 135         # la rodilla nunca bajó de aquí
 STRAIGHT_OTHER_KNEE = 150      # la otra rodilla siguió estirada (se dio un paso)
+STEP_MAX_DEPTH = 110           # un paso no dobla la rodilla más allá de esto
 
 
 class SquatPhase(str, enum.Enum):
@@ -82,6 +89,7 @@ class SquatStateMachine:
         self.prev_stable = None
         self.start_ts = None
         self.depth = StableExtremum("min", window=3)
+        self.thigh = StableExtremum("max", window=3)
         self.other_min = None
         self.other_samples = 0
         self.last_ts = None
@@ -96,6 +104,7 @@ class SquatStateMachine:
         metrics = dict(angles)
         metrics["knee_min"] = self.depth.value
         metrics["knee_samples"] = self.depth.samples
+        metrics["thigh_max"] = self.thigh.value
         metrics["evaluable"] = self.evaluable
         return metrics
 
@@ -103,8 +112,10 @@ class SquatStateMachine:
         knee_min = self.depth.value
         if knee_min is not None and knee_min > NOT_A_SQUAT_KNEE:
             return True
-        # Una sola pierna doblada mientras la otra sigue estirada: es un paso.
-        return (self.other_samples >= 2 and self.other_min is not None
+        # Una sola pierna doblada mientras la otra sigue estirada: es un paso. Solo se
+        # aplica si la rodilla no bajó mucho; una bajada real se evalúa (Bueno o Nulo).
+        return (knee_min is not None and knee_min > STEP_MAX_DEPTH
+                and self.other_samples >= 2 and self.other_min is not None
                 and self.other_min > STRAIGHT_OTHER_KNEE)
 
     def _discard(self, angles):
@@ -121,13 +132,20 @@ class SquatStateMachine:
             self.reason = "No se pudo medir la profundidad de la sentadilla."
             return "fail"
         self.evaluable = True
-        if knee_min <= SQUAT_MAX_KNEE:
-            self.status, self.reason = "VALIDO", None
-            return "lockout"
-        self.status = "NO_VALIDO"
-        self.reason = (f"Profundidad insuficiente: la rodilla bajó hasta {knee_min:.0f}° "
-                       f"y se requiere {SQUAT_MAX_KNEE}° o menos.")
-        return "fail"
+        thigh_max = self.thigh.value
+        if knee_min > SQUAT_MAX_KNEE:
+            self.status = "NO_VALIDO"
+            self.reason = (f"Profundidad insuficiente: la rodilla bajó hasta {knee_min:.0f}° "
+                           f"y se requiere {SQUAT_MAX_KNEE}° o menos.")
+            return "fail"
+        if thigh_max is not None and thigh_max < THIGH_MIN_ANGLE:
+            self.status = "NO_VALIDO"
+            self.reason = (f"Profundidad insuficiente: la cadera quedó por encima de la rodilla "
+                           f"(el muslo quedó {-thigh_max:.0f}° sobre la horizontal y debe llegar "
+                           f"al menos a paralelo).")
+            return "fail"
+        self.status, self.reason = "VALIDO", None
+        return "lockout"
 
     def _need(self, frames):
         """Frames seguidos necesarios para confirmar, según los FPS medidos."""
@@ -181,6 +199,9 @@ class SquatStateMachine:
 
         # Desde aquí el movimiento empezó: se acumula la profundidad robusta.
         stable = self.depth.add(knee)
+        # El muslo solo se evalúa cerca del fondo: si ahí no se pudo medir, decide la rodilla.
+        if knee <= SQUAT_MAX_KNEE + 20:
+            self.thigh.add(angles.get("thigh_angle"))
         other = angles.get("knee_angle_other")
         if other is not None:
             self.other_samples += 1
