@@ -140,6 +140,7 @@ class RecordingRouteTests(unittest.TestCase):
              patch.object(main, "detect_pose_from_frame", return_value=object()), \
              patch.object(main, "get_primary_landmarks", return_value=[object()]), \
              patch.object(main, "serialize_landmarks", return_value=[]), \
+             patch.object(main, "_overlay_points", return_value=None), \
              patch.object(main, "PoseFrameProcessor", Processor), \
              patch.object(main, "draw_pose_overlay", side_effect=lambda frame, *args, **kwargs: frame), \
              patch.object(main, "draw_requirement_bar", side_effect=lambda frame, *args, **kwargs: frame):

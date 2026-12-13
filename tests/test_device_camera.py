@@ -1,0 +1,90 @@
+import io
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
+
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/unifinalproject-test-matplotlib")
+
+import cv2
+import numpy as np
+
+import main
+import test_recording_routes as fixtures
+
+
+def jpeg(width=64, height=48):
+    ok, data = cv2.imencode(".jpg", np.zeros((height, width, 3), dtype=np.uint8))
+    assert ok
+    return io.BytesIO(data.tobytes())
+
+
+class DeviceCameraTests(unittest.TestCase):
+    def setUp(self):
+        fixtures.RecordingRouteTests.setUp(self)
+        for name, value in [("DEVICE_SESSIONS", {}), ("LATEST_POSE_RESULTS", {})]:
+            context = patch.object(main, name, value)
+            context.start()
+            self.addCleanup(context.stop)
+        empty = SimpleNamespace(pose_landmarks=[], pose_world_landmarks=[])
+        detect = patch.object(main, "detect_pose_from_frame", return_value=empty)
+        detect.start()
+        self.addCleanup(detect.stop)
+
+    def send(self, **form):
+        data = {"frame": (jpeg(), "frame.jpg"), "lift_type": "Squat", "athlete_id": "1", **form}
+        return self.client.post("/api/pose/frame", data=data, content_type="multipart/form-data")
+
+    def test_frame_is_analyzed_and_published_for_the_user(self):
+        response = self.send()
+        self.assertEqual(response.status_code, 200, response.json)
+        self.assertIn("overlay", response.json)
+        self.assertFalse(response.json["has_pose"])
+        latest = self.client.get("/api/pose/latest").json
+        self.assertEqual(latest["lift_type"], "Squat")
+        self.assertEqual(latest["performance"]["camera"], {"source": "device"})
+
+    def test_rejects_bad_requests(self):
+        self.assertEqual(main.app.test_client().post("/api/pose/frame").status_code, 401)
+        self.assertEqual(self.client.post("/api/pose/frame", data={}).status_code, 400)
+        bad = {"frame": (io.BytesIO(b"no es imagen"), "x.jpg")}
+        self.assertEqual(self.client.post("/api/pose/frame", data=bad, content_type="multipart/form-data").status_code, 400)
+        self.assertEqual(self.send(recording_id="no-existe").status_code, 404)
+
+    def test_phone_records_an_attempt_until_camera_stops(self):
+        recording_id = self.client.post("/api/recordings", json={"athlete_id": 1, "lift_type": "Squat", "mode": "normal"}).json["id"]
+        for _ in range(3):
+            self.assertEqual(self.send(recording_id=recording_id).status_code, 200)
+        self.assertEqual(self.client.get(f"/api/recordings/{recording_id}").json["state"], "recording")
+        self.client.post("/api/pose/frame/stop")
+        status = self.client.get(f"/api/recordings/{recording_id}").json
+        self.assertEqual(status["state"], "done")
+        with self.db_factory() as db:
+            self.assertEqual(db.query(main.Attempt).count(), 1)
+
+    def test_disconnected_phone_finishes_its_recording(self):
+        recording_id = self.client.post("/api/recordings", json={"athlete_id": 1, "lift_type": "Squat", "mode": "normal"}).json["id"]
+        self.send(recording_id=recording_id)
+        main.DEVICE_SESSIONS["admin"].last_seen -= main.DEVICE_IDLE_SECONDS + 1
+        status = self.client.get(f"/api/recordings/{recording_id}").json
+        self.assertEqual(status["state"], "done")
+        self.assertEqual(main.DEVICE_SESSIONS, {})
+
+    def test_changing_settings_starts_a_new_session(self):
+        self.send()
+        first = main.DEVICE_SESSIONS["admin"]
+        self.send()
+        self.assertIs(main.DEVICE_SESSIONS["admin"], first)
+        self.send(lift_type="Bench")
+        self.assertIsNot(main.DEVICE_SESSIONS["admin"], first)
+        self.assertTrue(first.closed)
+
+    def test_rotated_frames_keep_the_first_size(self):
+        self.send()
+        data = {"frame": (jpeg(48, 64), "frame.jpg"), "lift_type": "Squat", "athlete_id": "1"}
+        self.assertEqual(self.client.post("/api/pose/frame", data=data, content_type="multipart/form-data").status_code, 200)
+        self.assertEqual(main.DEVICE_SESSIONS["admin"].frame_size, (64, 48))
+
+
+if __name__ == "__main__":
+    unittest.main()

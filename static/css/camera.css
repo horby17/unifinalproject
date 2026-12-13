@@ -128,3 +128,9 @@
 .pose-target[hidden] { display: none; }
 .pose-target-auto { border: 1px solid currentColor; border-radius: 0.5rem; padding: 0.25rem 0.75rem; font-weight: 500; }
 .pose-target-auto[hidden] { display: none; }
+
+.device-camera { position: relative; }
+.device-camera[hidden] { display: none; }
+.device-camera video { display: block; background: #000; }
+.device-overlay { position: absolute; inset: 0; width: 100%; height: 100%; }
+.device-switch { position: absolute; top: 0.5rem; right: 0.5rem; padding: 0.35rem 0.75rem; border-radius: 0.5rem; background: rgba(0, 0, 0, 0.6); color: #fff; font-size: 0.8rem; font-weight: 500; }
