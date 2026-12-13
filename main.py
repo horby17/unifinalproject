@@ -704,7 +704,7 @@ def draw_requirement_bar(frame_bgr, landmarks, lift_type):
     x1 = int(max(0.0, min(xs) - margin) * w)
     x2 = int(min(1.0, max(xs) + margin) * w)
     y = int(min(max(y_norm, 0.0), 1.0) * h)
-    thickness = max(10, h // 40)
+    thickness = max(5, h // 80)          # la mitad que antes: más discreta
     green = (40, 200, 60)
     overlay = frame_bgr.copy()
     cv2.rectangle(overlay, (x1, y - thickness // 2), (x2, y + thickness // 2), green, -1)

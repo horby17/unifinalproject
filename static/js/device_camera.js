@@ -94,7 +94,7 @@
     const x1 = Math.max(0, Math.min(...xs) - 0.08) * w;
     const x2 = Math.min(1, Math.max(...xs) + 0.08) * w;
     const y = (ys.reduce((a, b) => a + b, 0) / ys.length) * h;
-    const thickness = Math.max(10, h / 40);
+    const thickness = Math.max(5, h / 80);
     ctx.fillStyle = "rgba(60, 200, 40, 0.85)";
     ctx.fillRect(x1, y - thickness / 2, x2 - x1, thickness);
     if (label) {
