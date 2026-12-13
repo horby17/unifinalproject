@@ -135,7 +135,7 @@ def run(video, model_variant, max_width, lift):
             series["raw"][a].append(processed_raw.angles.get(a))
         diffs.extend(processed.angle_diffs.values())
         if judge is not None:
-            if lift == "Squat":
+            if lift in {"Squat", "Deadlift"}:
                 judge_result = judge.update(processed.angles, int(t * 1000))
             else:
                 judge_result = judge.update(processed.landmarks, int(t * 1000))

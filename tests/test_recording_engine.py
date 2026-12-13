@@ -172,6 +172,59 @@ class RecordingTests(unittest.TestCase):
         finally:
             cap.release()
 
+    def test_clean_copy_is_recorded_without_the_drawings(self):
+        writers = []
+
+        def writer(path, *args):
+            writers.append((path, FakeWriter()))
+            return writers[-1][1]
+
+        r = self.make(mode="normal", writer=writer)
+        drawn = np.full_like(self.frame, 200)
+        for _ in range(5):
+            self.now += .1
+            r.process(drawn, True, {"knee_angle": 175, "hip_angle": 175}, clean_frame=self.frame)
+        r.finish()
+        paths = [path for path, _ in writers]
+        self.assertTrue(paths[0].endswith(r.video_filename))
+        self.assertTrue(paths[1].endswith(r.clean_filename))
+        overlay, clean = writers[0][1], writers[1][1]
+        self.assertEqual(len(overlay.frames), len(clean.frames))
+        self.assertTrue(all(f.max() == 200 for f in overlay.frames))
+        self.assertTrue(all(f.max() == 0 for f in clean.frames))
+        self.assertTrue(overlay.released and clean.released)
+
+    def test_without_clean_frames_only_one_video_is_written(self):
+        writers = []
+
+        def writer(path, *args):
+            writers.append(FakeWriter())
+            return writers[-1]
+
+        r = self.make(mode="normal", writer=writer)
+        self.feed(r, count=3)
+        r.finish()
+        self.assertEqual(len(writers), 1)
+
+    def test_real_clean_copy_is_saved_and_removed_on_cancel(self):
+        r = self.make(mode="normal", writer=cv2.VideoWriter)
+        for _ in range(10):
+            self.now += .1
+            r.process(self.frame, True, {"knee_angle": 175, "hip_angle": 175}, clean_frame=self.frame)
+        r.finish()
+        self.assertTrue(r.has_clean_video)
+        cap = cv2.VideoCapture(str(r.output_dir / r.clean_filename))
+        try:
+            self.assertTrue(cap.read()[0])
+        finally:
+            cap.release()
+        cancelled = self.make(mode="automatic", writer=cv2.VideoWriter)
+        self.now += .1
+        cancelled.process(self.frame, False, {}, clean_frame=self.frame)
+        cancelled.finish()
+        self.assertEqual(cancelled.state, "cancelled")
+        self.assertFalse(cancelled.has_clean_video)
+
     def test_result_waits_until_video_lasts_five_seconds(self):
         writers = []
 
