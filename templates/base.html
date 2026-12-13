@@ -219,6 +219,28 @@
                 </li>
                 <li>
                   <a
+                    href="/evaluation"
+                    class="menu-item group {{ 'menu-item-active' if active_page == 'evaluation' else 'menu-item-inactive' }}"
+                  >
+                    <svg class="{{ 'menu-item-icon-active' if active_page == 'evaluation' else 'menu-item-icon-inactive' }}" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M9 12L11 14L15 10M12 3L4 7V12C4 16.5 7.5 20 12 21C16.5 20 20 16.5 20 12V7L12 3Z" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span class="menu-item-text" :class="sidebarToggle ? 'lg:hidden' : ''">Valoración de jueces</span>
+                  </a>
+                </li>
+                <li>
+                  <a
+                    href="/agreement"
+                    class="menu-item group {{ 'menu-item-active' if active_page == 'agreement' else 'menu-item-inactive' }}"
+                  >
+                    <svg class="{{ 'menu-item-icon-active' if active_page == 'agreement' else 'menu-item-icon-inactive' }}" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                      <path d="M4 20V10M10 20V4M16 20V14M22 20H2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+                    </svg>
+                    <span class="menu-item-text" :class="sidebarToggle ? 'lg:hidden' : ''">Concordancia</span>
+                  </a>
+                </li>
+                <li>
+                  <a
                     href="/settings"
                     class="menu-item group {{ 'menu-item-active' if active_page == 'settings' else 'menu-item-inactive' }}"
                   >

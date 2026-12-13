@@ -14,7 +14,7 @@
     <p class="stats-description">Consulta los resultados de cada atleta y movimiento. Los porcentajes de éxito consideran únicamente los intentos buenos y nulos.</p>
     <form method="get" action="/dashboard" class="results-filters stats-filters" onchange="this.requestSubmit()">
       <div><label for="stats-athlete">Atleta</label><select id="stats-athlete" name="athlete_id"><option value="">Todos los atletas</option>{% for athlete in athletes %}<option value="{{ athlete.id }}" {% if athlete.id == athlete_id %}selected{% endif %}>{{ athlete.first_name }} {{ athlete.last_name }} · {{ athlete.document_id }}</option>{% endfor %}</select></div>
-      <div><label for="stats-movement">Movimiento</label><select id="stats-movement" name="lift_type"><option value="">Todos los movimientos</option>{% for value, label in [('Squat', 'Sentadilla'), ('Bench', 'Press de banca'), ('Deadlift', 'Peso muerto')] %}<option value="{{ value }}" {% if lift_type == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+      <div><label for="stats-movement">Movimiento</label><select id="stats-movement" name="lift_type"><option value="">Todos los movimientos</option>{% for value, label in [('Squat', 'Sentadilla'), ('Bench', 'Levantamiento en banco'), ('Deadlift', 'Peso muerto')] %}<option value="{{ value }}" {% if lift_type == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
     </form>
   </section>
   <div class="stats-metrics">
@@ -28,7 +28,7 @@
     <section class="stats-card stats-pie-card"><header class="stats-chart-header"><h3>Distribución de resultados</h3><p class="stats-description">Proporción por resultado</p></header><div class="stats-legend"><span><i style="background:#2563eb"></i>Bueno</span><span><i style="background:#14b8a6"></i>Nulo</span><span><i style="background:#f59e0b"></i>Sin evaluar</span></div><div id="results-pie" class="stats-plot"></div><footer class="stats-chart-footer"><a href="/results">Ver registro →</a></footer></section>
     <section class="stats-card stats-wide"><h3>Evolución del porcentaje de éxito</h3><p class="stats-description">Porcentaje acumulado de intentos buenos. Últimos 30 intentos evaluados, ordenados por registro (sin fechas disponibles).</p><div id="results-line" class="stats-plot"></div></section>
   </div>
-  <section class="stats-card stats-summary"><h3>Resumen por atleta y movimiento</h3><div class="overflow-x-auto"><table class="results-table"><thead><tr><th>Atleta</th><th>Movimiento</th><th>Buenos</th><th>Nulos</th><th>Sin evaluar</th></tr></thead><tbody>{% for group in statistics.groups %}<tr><td>{{ group.athlete }} <small>#{{ group.athlete_id }}</small></td><td>{{ {'Squat':'Sentadilla', 'Bench':'Press de banca', 'Deadlift':'Peso muerto'}.get(group.movement, group.movement) }}</td><td>{{ group.Bueno }}</td><td>{{ group.Nulo }}</td><td>{{ group['Sin evaluar'] }}</td></tr>{% endfor %}</tbody></table></div></section>
+  <section class="stats-card stats-summary"><h3>Resumen por atleta y movimiento</h3><div class="overflow-x-auto"><table class="results-table"><thead><tr><th>Atleta</th><th>Movimiento</th><th>Buenos</th><th>Nulos</th><th>Sin evaluar</th></tr></thead><tbody>{% for group in statistics.groups %}<tr><td>{{ group.athlete }} <small>#{{ group.athlete_id }}</small></td><td>{{ group.movement|lift_label }}</td><td>{{ group.Bueno }}</td><td>{{ group.Nulo }}</td><td>{{ group['Sin evaluar'] }}</td></tr>{% endfor %}</tbody></table></div></section>
   {% else %}<section class="stats-card stats-summary"><p>No hay resultados para los filtros seleccionados.</p></section>{% endif %}
   <div class="stats-card stats-summary">
     <div class="results-heading">
@@ -50,7 +50,7 @@
             {% for attempt, athlete in attempts %}
               <tr class="border-b border-gray-100 dark:border-gray-800">
                 <td class="px-3 py-2">{{ athlete.first_name }} {{ athlete.last_name }}</td>
-                <td class="px-3 py-2">{{ attempt.lift_type }}</td>
+                <td class="px-3 py-2">{{ attempt.lift_type|lift_label }}</td>
                 <td class="px-3 py-2">{{ attempt.ai_result }}</td>
                 <td class="px-3 py-2">{{ attempt.fail_reason | public_reason or '—' }}</td>
               </tr>
@@ -67,5 +67,5 @@
 
 {% block extra_js %}
 <script id="dashboard-statistics" type="application/json">{{ statistics|tojson }}</script>
-<script src="/static/js/dashboard.js?v=3" defer></script>
+<script src="/static/js/dashboard.js?v=4" defer></script>
 {% endblock %}

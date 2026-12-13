@@ -30,3 +30,18 @@
 .results-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; margin-top: 20px; }
 .results-page-links { display: flex; gap: 20px; }
 .results-empty { padding: 24px 0; }
+
+/* Valoración de jueces y concordancia */
+.judge-layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(240px, 1fr); gap: 24px; }
+@media (max-width: 900px) { .judge-layout { grid-template-columns: 1fr; } }
+.judge-video { width: 100%; max-height: 70vh; border-radius: 12px; background: #000; }
+.judge-actions { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 16px; }
+.judge-actions button { flex: 1 1 160px; min-height: 56px; border-radius: 12px; font-weight: 600; font-size: 16px; }
+.judge-good { background: #16a34a; color: #fff; }
+.judge-null { background: #475569; color: #fff; }
+.judge-selected { outline: 3px solid #2563eb; outline-offset: 2px; }
+.judge-progress { height: 8px; border-radius: 999px; background: #e5e7eb; overflow: hidden; margin: 8px 0 16px; }
+.judge-progress span { display: block; height: 100%; background: #2563eb; }
+.agreement-ok { color: #15803d; font-weight: 600; }
+.agreement-fail { color: #b91c1c; font-weight: 600; }
+.agreement-notes { display: grid; gap: 6px; margin-top: 16px; }

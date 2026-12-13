@@ -28,7 +28,7 @@
         <label for="resultsLift" class="text-sm font-medium text-gray-700 dark:text-gray-400">Tipo de levantamiento</label>
         <select id="resultsLift" name="lift_type" class="border border-gray-300 bg-white text-sm text-gray-800 dark:border-gray-700 dark:bg-gray-900 dark:text-white/90">
           <option value="">Todos los levantamientos</option>
-          {% for value, label in [('Squat', 'Sentadilla (Squat)'), ('Bench', 'Press de banca (Bench)'), ('Deadlift', 'Peso muerto (Deadlift)')] %}
+          {% for value, label in [('Squat', 'Sentadilla'), ('Bench', 'Levantamiento en banco'), ('Deadlift', 'Peso muerto')] %}
           <option value="{{ value }}" {% if lift_type == value %}selected{% endif %}>{{ label }}</option>
           {% endfor %}
         </select>
@@ -65,7 +65,7 @@
           {% for row in summary %}
           <tr class="border-b border-gray-100 dark:border-gray-800">
             <td class="results-competitor"><strong>{{ row.first_name }} {{ row.last_name }}</strong><small class="text-gray-500 dark:text-gray-400">{{ row.document_id }}</small></td>
-            <td>{{ row.lift_type }}</td><td>{{ row.total }}</td><td>{{ row.good }}</td><td>{{ row.null }}</td><td>{{ row.unevaluated }}</td>
+            <td>{{ row.lift_type|lift_label }}</td><td>{{ row.total }}</td><td>{{ row.good }}</td><td>{{ row.null }}</td><td>{{ row.unevaluated }}</td>
           </tr>
           {% endfor %}
         </tbody>
@@ -95,7 +95,7 @@
           <tr class="border-b border-gray-100 dark:border-gray-800">
             <td>#{{ attempt.id }}</td>
             <td class="results-competitor"><strong>{{ athlete.first_name }} {{ athlete.last_name }}</strong><small class="text-gray-500 dark:text-gray-400">{{ athlete.document_id }}</small></td>
-            <td>{{ attempt.lift_type }}</td>
+            <td>{{ attempt.lift_type|lift_label }}</td>
             <td><span class="results-badge {% if attempt.ai_result == 'Bueno' %}bg-green-50 text-green-700 dark:bg-green-900/30 dark:text-green-200{% elif attempt.ai_result == 'Nulo' %}bg-gray-100 text-gray-700 dark:bg-gray-800 dark:text-gray-300{% else %}bg-gray-50 text-gray-500 dark:bg-gray-900 dark:text-gray-400{% endif %}">{{ attempt.ai_result }}</span></td>
             <td class="results-reason">{{ attempt.fail_reason | public_reason or '—' }}</td>
             <td>

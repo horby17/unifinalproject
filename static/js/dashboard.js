@@ -4,7 +4,7 @@
   const data = JSON.parse(source.textContent);
   const keys = ['Bueno', 'Nulo', 'Sin evaluar'];
   const colors = ['#2563eb', '#14b8a6', '#f59e0b'];
-  const movements = {Squat: 'Sentadilla', Bench: 'Press de banca', Deadlift: 'Peso muerto'};
+  const movements = {Squat: 'Sentadilla', Bench: 'Levantamiento en banco', Deadlift: 'Peso muerto'};
   const node = (tag, attrs = {}, text) => {
     const el = document.createElementNS('http://www.w3.org/2000/svg', tag);
     Object.entries(attrs).forEach(([key, value]) => el.setAttribute(key, value));

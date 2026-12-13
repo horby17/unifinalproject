@@ -1,0 +1,89 @@
+{% extends "base.html" %}
+
+{% block extra_css %}
+<link href="/static/css/results.css?v=2" rel="stylesheet" />
+{% endblock %}
+
+{% macro pct(value) %}{{ '%.1f %%'|format(100 * value) if value is not none else '—' }}{% endmacro %}
+{% macro num(value) %}{{ '%.2f'|format(value) if value is not none else '—' }}{% endmacro %}
+{% macro mark(value, limit) %}{% if value is none %}{% elif value >= limit %}<span class="agreement-ok">✓</span>{% else %}<span class="agreement-fail">✗</span>{% endif %}{% endmacro %}
+
+{% macro metrics_row(label, m) %}
+<tr class="border-b border-gray-100 dark:border-gray-800">
+  <th scope="row">{{ label }}</th>
+  <td>{{ m.n }}</td>
+  <td>{{ pct(m.accuracy) }} {{ mark(m.accuracy, criteria.accuracy) }}</td>
+  <td>{{ pct(m.precision) }}</td>
+  <td>{{ pct(m.sensitivity) }}</td>
+  <td>{{ pct(m.f1) }} {{ mark(m.f1, criteria.f1) }}</td>
+  <td>{{ num(m.kappa) }} {{ mark(m.kappa, criteria.kappa) }}<small class="block text-gray-500">{{ level(m.kappa) }}</small></td>
+  <td>{{ num(m.fleiss) }}<small class="block text-gray-500">{{ level(m.fleiss) }}</small></td>
+  <td>VP {{ m.tp }} · FP {{ m.fp }} · FN {{ m.fn }} · VN {{ m.tn }}</td>
+  <td>{% if m.accepted is none %}—{% elif m.accepted %}<span class="agreement-ok">Aceptable</span>{% else %}<span class="agreement-fail">No alcanza</span>{% endif %}</td>
+</tr>
+{% endmacro %}
+
+{% block content %}
+<div class="mx-auto max-w-(--breakpoint-2xl) p-4 md:p-6">
+  <section class="results-section rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
+    <div class="results-heading">
+      <div>
+        <h3 class="text-theme-xl font-semibold text-gray-800 dark:text-white/90">Concordancia entre el sistema y los jueces</h3>
+        <p class="results-description text-sm text-gray-500 dark:text-gray-400">Cada intento se compara con la decisión de la mayoría de al menos {{ report.min_judges }} evaluadores. Criterio de aceptación: exactitud y F1 de {{ (100 * criteria.accuracy)|round|int }} % o más, y Kappa de Cohen de {{ criteria.kappa }} o más (concordancia sustancial).</p>
+      </div>
+      <div class="results-evidence">
+        <a href="/evaluation" class="text-sm font-medium text-brand-500">Valorar intentos</a>
+        <a href="/agreement.csv" class="text-sm font-medium text-brand-500">Descargar CSV</a>
+      </div>
+    </div>
+
+    <div class="overflow-x-auto">
+      <table class="results-table text-gray-600 dark:text-gray-300">
+        <caption class="sr-only">Métricas de concordancia por levantamiento</caption>
+        <thead class="border-b border-gray-200 text-gray-500 dark:border-gray-800 dark:text-gray-400">
+          <tr><th scope="col">Levantamiento</th><th scope="col">Intentos</th><th scope="col">Exactitud</th><th scope="col">Precisión</th><th scope="col">Sensibilidad</th><th scope="col">F1</th><th scope="col">Kappa de Cohen</th><th scope="col">Kappa de Fleiss (jueces)</th><th scope="col">Matriz</th><th scope="col">Resultado</th></tr>
+        </thead>
+        <tbody>
+          {% for value, label in lift_labels.items() %}
+          {% if value in report.by_lift %}{{ metrics_row(label, report.by_lift[value]) }}{% endif %}
+          {% endfor %}
+          {{ metrics_row('General', report.overall) }}
+        </tbody>
+      </table>
+    </div>
+
+    <div class="agreement-notes text-sm text-gray-500 dark:text-gray-400">
+      <p>Intentos con video: {{ report.total }}. Con menos de {{ report.min_judges }} valoraciones (aún no cuentan): {{ report.pending }}. Empates sin referencia: {{ report.ties }}. Sin resultado del sistema: {{ report.without_ai }}.</p>
+      <p>Clase positiva: «Bueno» (cumple). VP: el sistema y la referencia dicen Bueno; FP: el sistema dice Bueno y la referencia Nulo; FN: el sistema dice Nulo y la referencia Bueno; VN: ambos dicen Nulo.</p>
+      <p>El Kappa de Fleiss mide la concordancia de los jueces entre sí; indica qué tan confiable es la evaluación de referencia.</p>
+    </div>
+  </section>
+
+  <section class="results-section rounded-2xl border border-gray-200 bg-white p-5 dark:border-gray-800 dark:bg-white/[0.03]">
+    <h3 class="text-theme-xl font-semibold text-gray-800 dark:text-white/90">Detalle por intento</h3>
+    {% if rows %}
+    <div class="overflow-x-auto">
+      <table class="results-table text-gray-600 dark:text-gray-300">
+        <thead class="border-b border-gray-200 text-gray-500 dark:border-gray-800 dark:text-gray-400">
+          <tr><th scope="col">Intento</th><th scope="col">Levantamiento</th><th scope="col">Sistema</th><th scope="col">Jueces (Bueno / Nulo)</th><th scope="col">Referencia</th><th scope="col">Coincide</th></tr>
+        </thead>
+        <tbody>
+          {% for row in rows|reverse %}
+          <tr class="border-b border-gray-100 dark:border-gray-800">
+            <td>#{{ row.id }}</td>
+            <td>{{ row.lift_type|lift_label }}</td>
+            <td>{{ row.ai_result }}</td>
+            <td>{{ row.votes|select('equalto', 'Bueno')|list|length }} / {{ row.votes|select('equalto', 'Nulo')|list|length }}</td>
+            <td>{{ row.reference or ('Pendiente' if row.votes|length < report.min_judges else 'Empate') }}</td>
+            <td>{% if row.reference and row.ai_result in ['Bueno', 'Nulo'] %}{% if row.reference == row.ai_result %}<span class="agreement-ok">Sí</span>{% else %}<span class="agreement-fail">No</span>{% endif %}{% else %}—{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <p class="results-empty text-sm text-gray-500 dark:text-gray-400">Todavía no hay intentos con video.</p>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

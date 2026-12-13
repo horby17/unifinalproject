@@ -103,6 +103,10 @@ class LiftRecording:
         self.min_duration = min_duration
         self.post_roll = post_roll
         self.video_filename = f"{self.id}.webm"
+        # Copia sin dibujos (sin esqueleto ni barra de requisito) para que los jueces
+        # valoren a ciegas, sin ver lo que decidió el sistema.
+        self.clean_filename = f"{self.id}_limpio.webm"
+        self.clean_writer = None
         self.video_start = None
         self.frames_written = 0
         self.pending = None
@@ -144,32 +148,44 @@ class LiftRecording:
                 "message": self.message, "result": self.result, "error": self.error,
             }
 
-    def _open_writer(self, frame, now):
-        """Abre el video con el primer frame: desde ahí se graba todo de corrido."""
-        self.output_dir.mkdir(parents=True, exist_ok=True)
+    def _new_writer(self, filename, frame):
         height, width = frame.shape[:2]
-        self.writer = self.writer_factory(
-            str(self.output_dir / self.video_filename),
+        writer = self.writer_factory(
+            str(self.output_dir / filename),
             cv2.VideoWriter_fourcc(*"VP80"), self.video_fps, (width, height),
         )
-        if not self.writer.isOpened():
-            self.writer.release()
-            self.writer = None
+        if not writer.isOpened():
+            writer.release()
+            return None
+        return BackgroundVideoWriter(writer) if self.background_writer else writer
+
+    def _open_writer(self, frame, now, clean_frame=None):
+        """Abre el video con el primer frame: desde ahí se graba todo de corrido."""
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.writer = self._new_writer(self.video_filename, frame)
+        if self.writer is None:
             self.state = "error"
             self.error = "No se pudo iniciar la grabación de video."
             self.message = self.error
             return False
-        if self.background_writer:
-            self.writer = BackgroundVideoWriter(self.writer)
+        if clean_frame is not None:
+            # Si la copia limpia no se puede abrir, se graba solo el video con dibujos.
+            self.clean_writer = self._new_writer(self.clean_filename, clean_frame)
         self.video_start = now
         self.frames_written = 0
         return True
 
     def _discard_video(self):
-        if self.writer is not None:
-            self.writer.release()
-            self.writer = None
+        for writer in (self.writer, self.clean_writer):
+            if writer is not None:
+                writer.release()
+        self.writer = self.clean_writer = None
         (self.output_dir / self.video_filename).unlink(missing_ok=True)
+        (self.output_dir / self.clean_filename).unlink(missing_ok=True)
+
+    @property
+    def has_clean_video(self):
+        return (self.output_dir / self.clean_filename).exists()
 
     def _start(self, frame, now):
         """Marca el inicio del levantamiento (el video ya se está grabando)."""
@@ -178,17 +194,21 @@ class LiftRecording:
         self.started_at = now
         self.last_pose_at = now
 
-    def _write(self, frame, at):
+    def _write(self, frame, at, clean_frame=None):
         """Escribe a velocidad real: si la cámara entrega pocos frames por segundo
         (la detección de pose es lenta), repite el frame para que el video no dure menos
         que el levantamiento; si entrega de más, omite los sobrantes."""
         due = int((at - self.video_start) * self.video_fps) + 1
         count = max(0, min(due - self.frames_written, int(self.video_fps * 2)))
-        if isinstance(self.writer, BackgroundVideoWriter):
-            self.writer.write_many(frame, count)
-        else:
-            for _ in range(count):
-                self.writer.write(frame)
+        targets = [(self.writer, frame)]
+        if self.clean_writer is not None and clean_frame is not None:
+            targets.append((self.clean_writer, clean_frame))
+        for writer, image in targets:
+            if isinstance(writer, BackgroundVideoWriter):
+                writer.write_many(image, count)
+            else:
+                for _ in range(count):
+                    writer.write(image)
         self.frames_written = max(self.frames_written + count, due)
 
     def _decide(self, result, reason=None):
@@ -201,7 +221,9 @@ class LiftRecording:
             detail = f" · {reason}" if reason else ""
             self.message = f"Resultado: {result}{detail}. Terminando de grabar el video…"
 
-    def process(self, frame, has_pose, metrics, phase=None, status=None, reason=None):
+    def process(self, frame, has_pose, metrics, phase=None, status=None, reason=None, clean_frame=None):
+        """``frame``: imagen con los dibujos del análisis. ``clean_frame``: la misma imagen
+        sin dibujos (opcional), que se guarda como copia para los jueces."""
         with self.lock:
             if self.state in {"done", "cancelled", "error", "saving"}:
                 return
@@ -211,9 +233,9 @@ class LiftRecording:
             self.pose_frames = self.pose_frames + 1 if has_pose else 0
             knee = metrics.get("knee_angle") if has_pose else None
             hip = metrics.get("hip_angle") if has_pose else None
-            if self.writer is None and not self._open_writer(frame, now):
+            if self.writer is None and not self._open_writer(frame, now, clean_frame):
                 return
-            self._write(frame, now)
+            self._write(frame, now, clean_frame)
             if self.mode == "normal" and self.state == "starting":
                 self._start(frame, now)
             elif self.state == "waiting":
@@ -321,7 +343,8 @@ class LiftRecording:
                 self.state = "cancelled"
                 self.message = reason or "Grabación cancelada antes de iniciar"
                 return
-            writer, self.writer = self.writer, None
+            writer = [w for w in (self.writer, self.clean_writer) if w is not None]
+            self.writer = self.clean_writer = None
             metrics = dict(self.last_metrics)
             if self.pending is not None:
                 # El resultado ya estaba decidido; detener antes solo acorta el video.
@@ -332,7 +355,7 @@ class LiftRecording:
             evidence = self.evidence_frame if self.evidence_frame is not None else self.last_frame
             if self.knee_min is not None:
                 metrics["knee_min"] = self.knee_min
-            if isinstance(writer, BackgroundVideoWriter):
+            if any(isinstance(w, BackgroundVideoWriter) for w in writer):
                 # Terminar de codificar puede tardar unos segundos: se hace aparte para
                 # que el análisis en vivo no se congele mientras tanto.
                 self.state = "saving"
@@ -351,8 +374,9 @@ class LiftRecording:
             thread.join(timeout)
 
     def _complete(self, writer, evidence, result, reason, metrics):
-        """Cierra el video y guarda el intento."""
-        writer.release()
+        """Cierra los videos y guarda el intento."""
+        for item in writer:
+            item.release()
         with self.lock:
             try:
                 self.result = self.persist(self, evidence, result, reason, metrics)

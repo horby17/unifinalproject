@@ -1,4 +1,6 @@
 import collections
+import csv
+import io
 from datetime import datetime
 import json
 import logging
@@ -12,8 +14,8 @@ import time
 import uuid
 import cv2
 import numpy as np
-from flask import abort, flash, Flask, Response, jsonify, redirect, render_template, request, session, send_from_directory
-from sqlalchemy import Column, Float, Integer, String, Text, create_engine, case, func
+from flask import abort, flash, Flask, Response, jsonify, redirect, render_template, request, session, send_from_directory, url_for
+from sqlalchemy import Column, Float, Integer, String, Text, UniqueConstraint, create_engine, case, func
 from sqlalchemy.orm import declarative_base, sessionmaker
 from werkzeug.security import check_password_hash, generate_password_hash
 from werkzeug.utils import secure_filename
@@ -22,6 +24,7 @@ from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
 
 from deadlift_rules import DeadliftState, evaluate_deadlift
+import agreement
 from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
 from pose_tracking import SubjectTracker
@@ -144,12 +147,29 @@ class Attempt(Base):
     lift_type = Column(String(20), nullable=False)
     weight = Column(Float, nullable=True)
     video_path = Column(String(255), nullable=False)
+    # Video sin dibujos del análisis (para la valoración a ciegas de los jueces). Los
+    # videos subidos ya son originales; los intentos antiguos no tienen copia limpia.
+    clean_video_path = Column(String(255), nullable=True)
     image_path = Column(String(255), nullable=False)
     ai_result = Column(String(20), nullable=False)
     fail_reason = Column(Text, nullable=True)
     body_angles = Column(Text, nullable=True)
     # Misma forma que los registros antiguos: "AAAA-MM-DD HH:MM:SS" (hora local).
     created_at = Column(String(19), nullable=True,
+                        default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+
+
+class JudgeEvaluation(Base):
+    """Valoración independiente de un juez o entrenador sobre un intento guardado
+    (evaluación de referencia del protocolo). ``user_id`` es el usuario que valoró."""
+    __tablename__ = "judge_evaluations"
+    __table_args__ = (UniqueConstraint("attempt_id", "user_id", name="uq_judge_attempt"),)
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    attempt_id = Column(Integer, nullable=False, index=True)
+    user_id = Column(Integer, nullable=False)
+    decision = Column(String(10), nullable=False)   # "Bueno" o "Nulo"
+    created_at = Column(String(19), nullable=False,
                         default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
@@ -254,6 +274,16 @@ def require_login():
     return False
 
 
+# Nombres en español (terminología del protocolo). En la base de datos se guardan los
+# códigos internos Squat/Bench/Deadlift; solo cambia lo que ve el usuario.
+LIFT_LABELS = {"Squat": "Sentadilla", "Bench": "Levantamiento en banco", "Deadlift": "Peso muerto"}
+
+
+@app.template_filter("lift_label")
+def lift_label(value):
+    return LIFT_LABELS.get(value, value or "")
+
+
 @app.template_filter("public_reason")
 def public_reason(reason):
     if not reason:
@@ -273,6 +303,9 @@ def ensure_attempts_schema():
         if not cur.fetchone():
             return
         cols = conn.execute("PRAGMA table_info(attempts)").fetchall()
+        if not any(col[1] == "clean_video_path" for col in cols):
+            conn.execute("ALTER TABLE attempts ADD COLUMN clean_video_path VARCHAR(255)")
+            cols = conn.execute("PRAGMA table_info(attempts)").fetchall()
         weight_col = next((col for col in cols if col[1] == "weight"), None)
         if not weight_col or weight_col[3] == 0:
             return
@@ -613,7 +646,7 @@ def draw_pose_overlay(frame_bgr, landmarks, metrics, result_label=None, overlay_
         if overlay_info.get("exercise"):
             cv2.putText(
                 frame_bgr,
-                overlay_info["exercise"],
+                LIFT_LABELS.get(overlay_info["exercise"], overlay_info["exercise"]),
                 (10, line),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
@@ -624,7 +657,7 @@ def draw_pose_overlay(frame_bgr, landmarks, metrics, result_label=None, overlay_
         if overlay_info.get("phase"):
             cv2.putText(
                 frame_bgr,
-                f"Fase: {overlay_info['phase']}",
+                f"Fase: {PHASE_LABELS.get(overlay_info['phase'], overlay_info['phase'])}",
                 (10, line),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
@@ -635,7 +668,7 @@ def draw_pose_overlay(frame_bgr, landmarks, metrics, result_label=None, overlay_
         if overlay_info.get("status"):
             cv2.putText(
                 frame_bgr,
-                f"Estado: {overlay_info['status']}",
+                f"Estado: {STATUS_LABELS.get(overlay_info['status'], overlay_info['status'])}",
                 (10, line),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.6,
@@ -683,7 +716,7 @@ def _average_y(landmarks, indexes, min_visibility=0.35):
 
 def draw_requirement_bar(frame_bgr, landmarks, lift_type):
     """Barra verde horizontal a la altura que marca el requisito cumplido:
-    caderas/glúteo en sentadilla y peso muerto, muñecas (barra) en press de banca."""
+    caderas/glúteo en sentadilla y peso muerto, muñecas (barra) en levantamiento en banco."""
     if lift_type == "Bench":
         anchor = (15, 16)                 # muñecas
         label = "CODO OK"
@@ -825,6 +858,9 @@ def analyze_attempt(video_path, lift_type):
     detector = StreamPoseDetector()
     squat = SquatStateMachine() if lift_type == "Squat" else None
     squat_result = None
+    deadlift = DeadliftState() if lift_type == "Deadlift" else None
+    deadlift_result = None
+    thigh_lengths = collections.deque()
     base_ts = int(time.monotonic() * 1000)
 
     try:
@@ -851,10 +887,10 @@ def analyze_attempt(video_path, lift_type):
                 }
             raw = get_primary_landmarks(result, tracker)
             processed = processor.process(raw, get_world_landmarks(result, raw), t=position_ms / 1000.0,
-                                          side="auto" if squat else "left")
+                                          side="auto" if (squat or deadlift) else "left")
             if processed is None:
                 continue
-            frame_metrics = processed.angles
+            frame_metrics = lift_angles(lift_type, processed, frame.shape, thigh_lengths, position_ms / 1000.0)
             for key, extremum in extremes.items():
                 extremum.add(frame_metrics.get(sources[key]))
             if squat and not squat.finished:
@@ -862,6 +898,10 @@ def analyze_attempt(video_path, lift_type):
                 squat_result = squat.update(frame_metrics, int(position_ms))
                 deeper = squat.depth.value is not None and (previous_min is None or squat.depth.value < previous_min)
                 if deeper or key_frame is None:
+                    key_frame = draw_pose_overlay(frame.copy(), processed.landmarks, frame_metrics)
+            elif deadlift and deadlift.status == "PENDIENTE":
+                deadlift_result = deadlift.update(frame_metrics, int(position_ms))
+                if deadlift_result.event in {"lockout", "fail"} or key_frame is None:
                     key_frame = draw_pose_overlay(frame.copy(), processed.landmarks, frame_metrics)
             elif key_frame is None:
                 key_frame = draw_pose_overlay(frame.copy(), processed.landmarks, frame_metrics)
@@ -894,6 +934,13 @@ def analyze_attempt(video_path, lift_type):
             ai_result, fail_reason = "Nulo", "La sentadilla no terminó con el bloqueo (de pie) dentro del video."
             metrics["evaluable"] = squat.depth.value is not None
         metrics["phase"] = squat.phase.value
+    elif deadlift:
+        if deadlift.status in {"VALIDO", "NO_VALIDO"}:
+            ai_result = "Bueno" if deadlift.status == "VALIDO" else "Nulo"
+            fail_reason = deadlift.reason
+        else:
+            ai_result, fail_reason = "Nulo", "El peso muerto no llegó al bloqueo dentro del video."
+        metrics["phase"] = deadlift.phase.value
     else:
         ai_result, fail_reason = explain_lift_metrics(lift_type, metrics)
     return {
@@ -1056,6 +1103,115 @@ def results():
         athletes=athletes, attempts=attempts, summary=summary, total=total, page=page, pages=pages,
         athlete_id=athlete_id, lift_type=lift_type, selected_result=result,
     )
+
+
+def _evaluable_attempts(db, lift_type=""):
+    query = db.query(Attempt).filter(Attempt.video_path != "")
+    if lift_type:
+        query = query.filter(Attempt.lift_type == lift_type)
+    return query
+
+
+@app.route("/evaluation", methods=["GET", "POST"])
+def evaluation():
+    """Valoración a ciegas: el juez ve el video y decide sin conocer el resultado del sistema."""
+    if require_login():
+        return redirect("/login")
+    user = get_user(session["user"])
+    lift_type = request.values.get("lift_type", "")
+    if lift_type not in LIFT_LABELS:
+        lift_type = ""
+    if request.method == "POST":
+        attempt_id = request.form.get("attempt_id", type=int)
+        decision = request.form.get("decision", "")
+        if decision not in agreement.DECISIONS or attempt_id is None:
+            abort(400)
+        with SessionLocal() as db:
+            if db.get(Attempt, attempt_id) is None:
+                abort(404)
+            row = db.query(JudgeEvaluation).filter_by(attempt_id=attempt_id, user_id=user["id"]).first()
+            if row is None:
+                db.add(JudgeEvaluation(attempt_id=attempt_id, user_id=user["id"], decision=decision))
+            else:
+                row.decision = decision
+                row.created_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            db.commit()
+        return redirect(url_for("evaluation", lift_type=lift_type))
+    with SessionLocal() as db:
+        judged = db.query(JudgeEvaluation.attempt_id).filter(JudgeEvaluation.user_id == user["id"])
+        requested = request.args.get("attempt_id", type=int)
+        base = _evaluable_attempts(db, lift_type)
+        if requested is not None:
+            attempt = base.filter(Attempt.id == requested).first()
+        else:
+            attempt = base.filter(~Attempt.id.in_(judged)).order_by(Attempt.id).first()
+        total = base.count()
+        done = base.filter(Attempt.id.in_(judged)).count()
+        mine = (db.query(JudgeEvaluation, Attempt).join(Attempt, Attempt.id == JudgeEvaluation.attempt_id)
+                .filter(JudgeEvaluation.user_id == user["id"]).order_by(JudgeEvaluation.id.desc()).limit(10).all())
+        current = None
+        if attempt is not None:
+            row = db.query(JudgeEvaluation).filter_by(attempt_id=attempt.id, user_id=user["id"]).first()
+            current = row.decision if row else None
+    return render_template(
+        "evaluation.html", username=session.get("user"), active_page="evaluation",
+        page_title="Valoración de jueces", attempt=attempt, current=current, total=total, done=done,
+        mine=mine, lift_type=lift_type, lift_labels=LIFT_LABELS,
+    )
+
+
+def _agreement_rows(db):
+    votes = {}
+    for attempt_id, decision in db.query(JudgeEvaluation.attempt_id, JudgeEvaluation.decision):
+        votes.setdefault(attempt_id, []).append(decision)
+    rows = []
+    for attempt in _evaluable_attempts(db).order_by(Attempt.id):
+        attempt_votes = votes.get(attempt.id, [])
+        rows.append({
+            "id": attempt.id, "lift_type": attempt.lift_type, "ai_result": attempt.ai_result,
+            "votes": attempt_votes, "reference": agreement.reference_decision(attempt_votes),
+            "created_at": attempt.created_at, "blind": bool(attempt.clean_video_path),
+        })
+    return rows
+
+
+@app.route("/agreement")
+def agreement_report():
+    """Concordancia entre el sistema y la evaluación de referencia (fase de verificación)."""
+    if require_login():
+        return redirect("/login")
+    with SessionLocal() as db:
+        rows = _agreement_rows(db)
+    report = agreement.build_report(rows)
+    return render_template(
+        "agreement.html", username=session.get("user"), active_page="agreement",
+        page_title="Concordancia", report=report, rows=rows, lift_labels=LIFT_LABELS,
+        level=agreement.kappa_level, criteria={
+            "accuracy": agreement.MIN_ACCURACY, "f1": agreement.MIN_F1, "kappa": agreement.MIN_KAPPA},
+    )
+
+
+@app.route("/agreement.csv")
+def agreement_csv():
+    """Datos por intento para anexar al informe (una fila por intento)."""
+    if require_login():
+        return redirect("/login")
+    with SessionLocal() as db:
+        rows = _agreement_rows(db)
+    out = io.StringIO()
+    writer = csv.writer(out)
+    writer.writerow(["intento", "levantamiento", "fecha", "resultado_sistema", "valoraciones_bueno",
+                     "valoraciones_nulo", "referencia_mayoria", "coincide", "video_sin_dibujos"])
+    for row in rows:
+        good = row["votes"].count("Bueno")
+        null = row["votes"].count("Nulo")
+        matches = "" if row["reference"] is None or row["ai_result"] not in agreement.DECISIONS \
+            else ("si" if row["reference"] == row["ai_result"] else "no")
+        writer.writerow([row["id"], LIFT_LABELS.get(row["lift_type"], row["lift_type"]), row["created_at"] or "",
+                         row["ai_result"], good, null, row["reference"] or "", matches,
+                         "si" if row["blind"] else "no"])
+    return Response("\ufeff" + out.getvalue(), mimetype="text/csv",
+                    headers={"Content-Disposition": "attachment; filename=concordancia.csv"})
 
 
 @app.route("/settings", methods=["GET", "POST"])
@@ -1269,6 +1425,7 @@ def attempt_auto():
             lift_type=lift_type,
             weight=None,
             video_path=video_path,
+            clean_video_path=video_path,   # el video subido es el original, sin dibujos
             image_path=image_path,
             ai_result=analysis["ai_result"],
             fail_reason=analysis["fail_reason"],
@@ -1345,6 +1502,8 @@ class LivePoseSession:
             self.frame_size = (frame.shape[1], frame.shape[0])
         elif (frame.shape[1], frame.shape[0]) != self.frame_size:
             frame = cv2.resize(frame, self.frame_size)
+        # Copia sin dibujos para el video que valoran los jueces.
+        clean_frame = frame.copy() if self.recording is not None else None
         subject = None
         others = []
         requirement_shown = False
@@ -1376,7 +1535,7 @@ class LivePoseSession:
                 draw_other_person(frame, other)
             processed = self.processor.process(
                 raw_landmarks, get_world_landmarks(pose_result, raw_landmarks), t=t_capture,
-                side="auto" if self.lift_type == "Squat" else "left",
+                side="auto" if self.lift_type in {"Squat", "Deadlift"} else "left",
             )
             if processed:
                 has_pose = True
@@ -1384,8 +1543,13 @@ class LivePoseSession:
                 landmarks = processed.landmarks
                 subject = landmarks
                 landmark_data = serialize_landmarks(landmarks)
+                if self.recording is not None and self.recording.arming:
+                    # Cuenta regresiva: lo que pase junto al celular no cuenta.
+                    self.squat_state.reset()
+                    self.deadlift_state.reset()
+                angles = lift_angles(self.lift_type, processed, frame.shape, self.thigh_lengths, t_capture)
                 if self.lift_type == "Deadlift":
-                    deadlift_result = evaluate_deadlift(landmarks, timestamp_ms, self.deadlift_state)
+                    deadlift_result = evaluate_deadlift(angles, timestamp_ms, self.deadlift_state)
                     metrics = deadlift_result.metrics
                     reason = deadlift_result.reason
                     overlay_info = {
@@ -1428,26 +1592,6 @@ class LivePoseSession:
                         else "Nulo" if bench_result.status == "NO_VALIDO" else None
                     )
                 elif self.lift_type == "Squat":
-                    angles = dict(processed.angles)
-                    # Rodilla del otro lado: en una sentadilla se doblan las dos; al caminar, una.
-                    other_side = "right" if angles.get("side") == "left" else "left"
-                    if len(landmarks) > max(LEG_SIDES[1]):
-                        angles["knee_angle_other"] = compute_joint_angles(landmarks, side=other_side).get("knee_angle")
-                        vector = thigh_vector(landmarks, angles.get("side"), frame.shape)
-                        if vector is not None:
-                            self.thigh_lengths.append((t_capture, math.hypot(*vector)))
-                        while self.thigh_lengths and t_capture - self.thigh_lengths[0][0] > THIGH_REFERENCE_SECONDS:
-                            self.thigh_lengths.popleft()
-                        reference = max((length for _, length in self.thigh_lengths), default=None)
-                        angles["thigh_angle"] = thigh_angle(vector, reference)
-                    # Si las piernas no se ven completas (por ejemplo, la persona está pegada
-                    # al celular), MediaPipe inventa rodillas y tobillos: no se usan.
-                    if not legs_in_frame(landmarks):
-                        angles = {**angles, "knee_angle": None, "hip_angle": None, "knee_angle_other": None,
-                                  "thigh_angle": None}
-                    if self.recording is not None and self.recording.arming:
-                        # Cuenta regresiva: lo que pase junto al celular no cuenta.
-                        self.squat_state.reset()
                     squat_result = self.squat_state.update(angles, timestamp_ms)
                     metrics = squat_result.metrics
                     reason = squat_result.reason
@@ -1482,7 +1626,7 @@ class LivePoseSession:
             self.recording.process(
                 frame, has_pose, metrics,
                 phase=(overlay_info or {}).get("phase"),
-                status=(overlay_info or {}).get("status"), reason=reason,
+                status=(overlay_info or {}).get("status"), reason=reason, clean_frame=clean_frame,
             )
             saved_result = self.recording.snapshot().get("result")
             result_label = saved_result["ai_result"] if saved_result and self.recording.mode == "automatic" else None
@@ -1537,6 +1681,49 @@ def legs_in_frame(landmarks, min_visibility=0.5, bottom_margin=0.02):
     return any(all(inside(landmarks[i]) for i in side) for side in LEG_SIDES)
 
 
+def lift_angles(lift_type, processed, shape, thigh_lengths, t):
+    """Ángulos del frame más las medidas de posición que usan las reglas:
+    inclinación del muslo (sentadilla) y altura de las manos (peso muerto)."""
+    angles = dict(processed.angles)
+    landmarks = processed.landmarks
+    if len(landmarks) <= max(LEG_SIDES[1]):
+        return angles
+    side = angles.get("side")
+    if lift_type == "Squat":
+        other_side = "right" if side == "left" else "left"
+        angles["knee_angle_other"] = compute_joint_angles(landmarks, side=other_side).get("knee_angle")
+        vector = thigh_vector(landmarks, side, shape)
+        if vector is not None:
+            thigh_lengths.append((t, math.hypot(*vector)))
+        while thigh_lengths and t - thigh_lengths[0][0] > THIGH_REFERENCE_SECONDS:
+            thigh_lengths.popleft()
+        reference = max((length for _, length in thigh_lengths), default=None)
+        angles["thigh_angle"] = thigh_angle(vector, reference)
+    elif lift_type == "Deadlift":
+        angles["hands_below_knee"] = hands_below_knee(landmarks, side)
+    # Piernas fuera de la imagen (persona pegada a la cámara): MediaPipe las inventa.
+    if not legs_in_frame(landmarks):
+        for key in ("knee_angle", "hip_angle", "knee_angle_other", "thigh_angle", "hands_below_knee"):
+            if key in angles:
+                angles[key] = None
+    return angles
+
+
+def hands_below_knee(landmarks, side, min_visibility=0.5):
+    """Altura de las manos respecto a la pierna: 0 = a la altura de la rodilla,
+    1 = a la altura del tobillo, negativo = por encima de la rodilla."""
+    _, knee_i, ankle_i = LEG_SIDES[1] if side == "right" else LEG_SIDES[0]
+    knee, ankle = landmarks[knee_i], landmarks[ankle_i]
+    wrists = [landmarks[i] for i in (15, 16) if getattr(landmarks[i], "visibility", 1.0) >= min_visibility]
+    if not wrists or min(getattr(knee, "visibility", 1.0), getattr(ankle, "visibility", 1.0)) < min_visibility:
+        return None
+    shin = ankle.y - knee.y
+    if shin <= 0.01:
+        return None
+    wrist_y = max(point.y for point in wrists)   # la mano más baja (sostiene la barra)
+    return (wrist_y - knee.y) / shin
+
+
 THIGH_REFERENCE_SECONDS = 4.0
 
 
@@ -1564,9 +1751,16 @@ def thigh_angle(vector, reference_length):
 
 
 PHASE_LABELS = {
+    # Sentadilla
     "STANDING": "DE PIE", "DESCENDING": "BAJANDO", "BOTTOM_POSITION": "ABAJO",
     "ASCENDING": "SUBIENDO", "LOCKOUT": "TERMINADO",
+    # Peso muerto
+    "SETUP": "PREPARACION", "PULL": "SUBIENDO", "DOWN": "BAJANDO",
+    # Levantamiento en banco
+    "IDLE": "EN ESPERA", "UNRACK": "SALIDA DEL SOPORTE", "DESCENT": "BAJANDO",
+    "CHEST": "PAUSA EN EL PECHO", "ASCENT": "SUBIENDO", "RACK": "AL SOPORTE", "END": "TERMINADO",
 }
+STATUS_LABELS = {"VALIDO": "VALIDO", "NO_VALIDO": "NO VALIDO", "PENDIENTE": "PENDIENTE"}
 REQUIREMENT_LABELS = {"Squat": "PROFUNDIDAD OK", "Deadlift": "BLOQUEO OK", "Bench": "CODO OK"}
 
 
@@ -1774,10 +1968,12 @@ def persist_recording(recording, frame, result, reason, metrics):
     reason = public_reason(reason)
     image_path = save_frame_image(frame, "automatic" if recording.mode == "automatic" else "recording")
     video_path = f"/uploads/attempts/videos/{recording.video_filename}"
+    clean_path = (f"/uploads/attempts/videos/{recording.clean_filename}"
+                  if getattr(recording, "has_clean_video", False) else None)
     with SessionLocal() as db:
         attempt = Attempt(
             athlete_id=recording.athlete_id, lift_type=recording.lift_type,
-            weight=None, video_path=video_path, image_path=image_path,
+            weight=None, video_path=video_path, clean_video_path=clean_path, image_path=image_path,
             ai_result=result, fail_reason=reason, body_angles=json.dumps(metrics),
         )
         db.add(attempt)
