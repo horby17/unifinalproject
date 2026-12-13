@@ -239,3 +239,18 @@ class RecordingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BackgroundWriterTests(unittest.TestCase):
+    def test_writes_every_copy_before_closing(self):
+        from recording_engine import BackgroundVideoWriter
+        inner = FakeWriter()
+        writer = BackgroundVideoWriter(inner)
+        frame = np.zeros((4, 4, 3), dtype=np.uint8)
+        writer.write_many(frame, 5)
+        frame[:] = 255          # el frame original puede cambiar: se guardó una copia
+        writer.write(frame)
+        writer.release()
+        self.assertEqual(len(inner.frames), 6)
+        self.assertEqual(int(inner.frames[0].max()), 0)
+        self.assertTrue(inner.released)

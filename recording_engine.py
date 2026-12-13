@@ -1,6 +1,7 @@
 """Recording lifecycle driven by the frames already processed by the camera stream."""
 
 from pathlib import Path
+import queue
 import threading
 import time
 import uuid
@@ -8,6 +9,46 @@ import uuid
 import cv2
 
 VIDEO_FPS = 20.0
+
+
+class BackgroundVideoWriter:
+    """Codifica el video en un hilo aparte.
+
+    Codificar VP8 cuesta ~20 ms por frame y, cuando llegan pocos frames por segundo
+    (la cámara del celular), cada uno se repite varias veces para mantener la velocidad
+    real del video. Hacerlo dentro del análisis lo frenaba hasta ~3 frames por segundo."""
+
+    def __init__(self, writer):
+        self.writer = writer
+        self.queue = queue.Queue()
+        self.thread = threading.Thread(target=self._run, name="video-writer", daemon=True)
+        self.thread.start()
+
+    def isOpened(self):
+        return self.writer.isOpened()
+
+    def write_many(self, frame, count):
+        if count > 0:
+            self.queue.put((frame.copy(), count))
+
+    def write(self, frame):
+        self.write_many(frame, 1)
+
+    def _run(self):
+        while True:
+            item = self.queue.get()
+            if item is None:
+                return
+            frame, count = item
+            for _ in range(count):
+                self.writer.write(frame)
+
+    def release(self):
+        """Termina de escribir lo pendiente y cierra el archivo."""
+        self.queue.put(None)
+        self.thread.join()
+        self.writer.release()
+
 # El video automático graba de corrido desde que se inicia la grabación (no desde que se
 # detecta el movimiento) y termina poco después de decidir el resultado.
 MIN_VIDEO_SECONDS = 5.0       # duración mínima total del video
@@ -36,6 +77,8 @@ class LiftRecording:
         self.output_dir = Path(output_dir)
         self.persist = persist
         self.clock = clock
+        # Con el escritor real, el video se codifica en segundo plano.
+        self.background_writer = writer_factory is None
         self.writer_factory = writer_factory or cv2.VideoWriter
         self.lock = threading.RLock()
         self.state = "waiting" if mode == "automatic" else "starting"
@@ -87,6 +130,8 @@ class LiftRecording:
             self.error = "No se pudo iniciar la grabación de video."
             self.message = self.error
             return False
+        if self.background_writer:
+            self.writer = BackgroundVideoWriter(self.writer)
         self.video_start = now
         self.frames_written = 0
         return True
@@ -109,10 +154,13 @@ class LiftRecording:
         (la detección de pose es lenta), repite el frame para que el video no dure menos
         que el levantamiento; si entrega de más, omite los sobrantes."""
         due = int((at - self.video_start) * VIDEO_FPS) + 1
-        for _ in range(min(due - self.frames_written, int(VIDEO_FPS * 2))):
-            self.writer.write(frame)
-            self.frames_written += 1
-        self.frames_written = max(self.frames_written, due)
+        count = max(0, min(due - self.frames_written, int(VIDEO_FPS * 2)))
+        if isinstance(self.writer, BackgroundVideoWriter):
+            self.writer.write_many(frame, count)
+        else:
+            for _ in range(count):
+                self.writer.write(frame)
+        self.frames_written = max(self.frames_written + count, due)
 
     def _decide(self, result, reason=None):
         """Fija el resultado y sigue grabando hasta cumplir la duración mínima del video."""
