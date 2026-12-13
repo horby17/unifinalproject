@@ -36,7 +36,8 @@ function updateRecordingControls() {
   athleteSelect.disabled = Boolean(active || recordingBusy);
   liftType.disabled = Boolean(active || recordingBusy);
   recordingMode.disabled = Boolean(active || recordingBusy);
-  recordBtn.disabled = recordingBusy || (isCameraDisabled() && !active);
+  const saving = Boolean(currentRecording && currentRecording.state === "saving");
+  recordBtn.disabled = recordingBusy || saving || (isCameraDisabled() && !active);
   recordBtn.textContent = active
     ? (currentRecording.state === "waiting" ? "Cancelar automático" : "Detener grabación")
     : (selectedRecordingMode() === "automatic" ? "Activar automático" : "Iniciar grabación");
@@ -92,7 +93,7 @@ function pollRecording(id) {
       const data = await recordingRequest(`/api/recordings/${id}`);
       if (!currentRecording || currentRecording.id !== id) return;
       renderRecording(data);
-      if (isRecordingActive()) pollRecording(id);
+      if (isRecordingActive() || data.state === "saving") pollRecording(id);
     } catch (error) {
       showRecordingFeedback("No se pudo consultar la grabación. Intentando reconectar…");
       if (currentRecording && currentRecording.id === id && isRecordingActive()) pollRecording(id);
@@ -107,6 +108,7 @@ async function stopRecording() {
   });
   clearTimeout(recordingTimer);
   renderRecording(data);
+  if (data.state === "saving") pollRecording(data.id);
 }
 
 if (recordBtn) {
@@ -238,14 +240,19 @@ async function sendPoseTarget(body) {
 }
 
 if (poseStream && poseTarget) {
+  const selectPoseTargetAt = (x, y) => {
+    poseTargetPending = true;
+    poseTargetHelp.textContent = "Buscando a la persona que tocaste…";
+    sendPoseTarget({ x, y });
+  };
+  // La cámara del dispositivo (device_camera.js) avisa aquí cuando se toca su imagen.
+  window.onPoseTargetTap = selectPoseTargetAt;
   poseStream.addEventListener("click", event => {
     const rect = poseStream.getBoundingClientRect();
     const x = (event.clientX - rect.left) / rect.width;
     const y = (event.clientY - rect.top) / rect.height;
     if (x < 0 || x > 1 || y < 0 || y > 1) return;
-    poseTargetPending = true;
-    poseTargetHelp.textContent = "Buscando a la persona que tocaste…";
-    sendPoseTarget({ x, y });
+    selectPoseTargetAt(x, y);
   });
   poseTargetAuto.addEventListener("click", () => {
     poseTargetPending = false;
@@ -323,10 +330,41 @@ function isCameraDisabled() {
   return Boolean(disableCamera && disableCamera.checked);
 }
 
+const cameraSourceSelect = document.getElementById("cameraSource");
+
+function usingDeviceCamera() {
+  return Boolean(window.DeviceCamera && cameraSourceSelect && cameraSourceSelect.value === "device");
+}
+
+function startDeviceCamera() {
+  // El servidor deja de usar su webcam: los frames llegan desde este navegador.
+  poseStream.removeAttribute("src");
+  poseStream.hidden = true;
+  showCameraPlaceholder("Abriendo la cámara del dispositivo", "Acepta el permiso de cámara del navegador si te lo pide.");
+  window.DeviceCamera.start({
+    liftType: liftType ? liftType.value : "",
+    athleteId: athleteSelect ? athleteSelect.value : "",
+    recordingId: () => (isRecordingActive() ? currentRecording.id : ""),
+    onReady() {
+      cameraPlaceholder.hidden = true;
+      if (poseTarget) poseTarget.hidden = false;
+    },
+    onError(message) {
+      showCameraPlaceholder("Cámara del dispositivo no disponible", message);
+    },
+  });
+  setStatus("Listo");
+}
+
 function setCameraState(disabled) {
   if (!poseStream) return;
   clearTimeout(cameraTimer);
   restartPoseAnalysis(disabled);
+  if (window.DeviceCamera && (disabled || !usingDeviceCamera())) window.DeviceCamera.stop();
+  if (!disabled && usingDeviceCamera()) {
+    startDeviceCamera();
+    return;
+  }
   if (disabled) {
     poseStream.dataset.prevSrc = poseStream.src || "/pose/stream";
     showCameraPlaceholder("Cámara deshabilitada", "Desmarca «Deshabilitar cámara» para activar la vista en tiempo real.");
@@ -363,6 +401,19 @@ if (athleteSelect) {
     if (!isCameraDisabled()) {
       setCameraState(false);
     }
+  });
+}
+
+if (cameraSourceSelect && cameraSourceSelect.addEventListener) {
+  let saved = null;
+  try { saved = window.localStorage && window.localStorage.getItem("cameraSource"); } catch (error) { saved = null; }
+  const touchDevice = Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+  // En un celular se usa por defecto su propia cámara.
+  if (saved === "device" || saved === "server") cameraSourceSelect.value = saved;
+  else if (touchDevice) cameraSourceSelect.value = "device";
+  cameraSourceSelect.addEventListener("change", () => {
+    try { window.localStorage.setItem("cameraSource", cameraSourceSelect.value); } catch (error) { /* sin almacenamiento */ }
+    if (!isCameraDisabled()) setCameraState(false);
   });
 }
 

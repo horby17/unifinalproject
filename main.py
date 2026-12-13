@@ -1,3 +1,5 @@
+import collections
+from datetime import datetime
 import json
 import logging
 import secrets
@@ -23,8 +25,8 @@ from deadlift_rules import DeadliftState, evaluate_deadlift
 from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
 from pose_tracking import SubjectTracker
-from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d
-from squat_rules import SQUAT_MAX_KNEE, SquatStateMachine
+from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d, compute_joint_angles
+from squat_rules import SQUAT_MAX_KNEE, THIGH_MIN_ANGLE, SquatStateMachine
 import vision_config
 
 pose_logger = logging.getLogger("evolution.pose")
@@ -146,6 +148,9 @@ class Attempt(Base):
     ai_result = Column(String(20), nullable=False)
     fail_reason = Column(Text, nullable=True)
     body_angles = Column(Text, nullable=True)
+    # Misma forma que los registros antiguos: "AAAA-MM-DD HH:MM:SS" (hora local).
+    created_at = Column(String(19), nullable=True,
+                        default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
 def init_db():
@@ -660,7 +665,9 @@ def requirement_met(lift_type, metrics):
     """Indica si los ángulos de ESTE frame cumplen el requisito del levantamiento."""
     knee, hip, elbow = metrics.get("knee_angle"), metrics.get("hip_angle"), metrics.get("elbow_angle")
     if lift_type == "Squat":
-        return knee is not None and knee <= SQUAT_MAX_KNEE
+        thigh = metrics.get("thigh_angle")
+        return (knee is not None and knee <= SQUAT_MAX_KNEE
+                and (thigh is None or thigh >= THIGH_MIN_ANGLE))
     if lift_type == "Deadlift":
         return (hip is not None and hip >= DEADLIFT_MIN_HIP
                 and (knee is None or knee >= DEADLIFT_MIN_HIP))
@@ -697,7 +704,7 @@ def draw_requirement_bar(frame_bgr, landmarks, lift_type):
     x1 = int(max(0.0, min(xs) - margin) * w)
     x2 = int(min(1.0, max(xs) + margin) * w)
     y = int(min(max(y_norm, 0.0), 1.0) * h)
-    thickness = max(10, h // 40)
+    thickness = max(5, h // 80)          # la mitad que antes: más discreta
     green = (40, 200, 60)
     overlay = frame_bgr.copy()
     cv2.rectangle(overlay, (x1, y - thickness // 2), (x2, y + thickness // 2), green, -1)
@@ -1296,6 +1303,281 @@ def _angles_3d_summary(processed):
     }
 
 
+class LivePoseSession:
+    """Análisis en vivo frame a frame, sin importar de dónde vengan los frames:
+    la webcam del servidor (/pose/stream) o la cámara del celular (/api/pose/frame)."""
+
+    def __init__(self, owner, lift_type=None, athlete_id=None, view=None, recording=None,
+                 camera_info=None, key=None):
+        self.owner = owner
+        self.lift_type = lift_type
+        self.athlete_id = athlete_id
+        self.recording = recording
+        self.camera_info = camera_info or {}
+        self.key = key
+        self.process_max_width = vision_config.CameraConfig.from_env().process_max_width
+        self.timer = vision_config.StreamTimer()
+        self.detector = StreamPoseDetector()
+        self.processor = PoseFrameProcessor()
+        self.deadlift_state = DeadliftState()
+        self.bench_state = BenchStateMachine(view=view or "frontal")
+        self.squat_state = SquatStateMachine()
+        self.tracker = SubjectTracker(lift_type=lift_type)
+        self.was_locked = False
+        self.requirement_met_at = None
+        self.frame_size = None
+        self.last_seen = time.monotonic()
+        self.lock = threading.Lock()
+        self.closed = False
+        self.overlay = {}
+        self.thigh_lengths = collections.deque()   # (t, largo del muslo) de los últimos segundos
+        self.max_seq = None        # último número de frame admitido (cámara del celular)
+        self.processed_seq = None  # último número de frame analizado
+
+    def process(self, frame):
+        """Analiza un frame y devuelve el frame dibujado. Publica el resultado del usuario."""
+        self.last_seen = time.monotonic()
+        # Timestamp real de captura (no se asume que la cámara mantenga 30 FPS).
+        t_capture, timestamp_ms = self.timer.capture()
+        frame = vision_config.resize_for_processing(frame, self.process_max_width)
+        # El video grabado necesita un tamaño fijo (por ejemplo, si el celular gira).
+        if self.frame_size is None:
+            self.frame_size = (frame.shape[1], frame.shape[0])
+        elif (frame.shape[1], frame.shape[0]) != self.frame_size:
+            frame = cv2.resize(frame, self.frame_size)
+        subject = None
+        others = []
+        requirement_shown = False
+        has_pose = False
+        metrics = {"knee_angle": None, "hip_angle": None, "elbow_angle": None}
+        landmark_data = []
+        result_label = None
+        overlay_info = None
+        pose_error = None
+        reason = None
+        with LATEST_POSE_RESULT_LOCK:
+            has_request = self.owner in POSE_TARGET_REQUESTS
+            target = POSE_TARGET_REQUESTS.pop(self.owner, None)
+        if has_request:
+            if target is None:
+                self.tracker.clear_target()
+            else:
+                self.tracker.request_target(*target)
+        try:
+            pose_result = self.detector.detect(frame, timestamp_ms)
+            raw_landmarks = get_primary_landmarks(pose_result, self.tracker)
+            # Persona nueva (o elegida a mano): los filtros no deben arrastrar a la anterior.
+            if self.tracker.locked and (not self.was_locked or has_request):
+                self.processor.reset()
+            self.was_locked = self.tracker.locked
+            # Las demás personas se dibujan en gris para que se vea a quién se sigue.
+            others = [other for other in self.tracker.last_candidates if other is not raw_landmarks]
+            for other in others:
+                draw_other_person(frame, other)
+            processed = self.processor.process(
+                raw_landmarks, get_world_landmarks(pose_result, raw_landmarks), t=t_capture,
+                side="auto" if self.lift_type == "Squat" else "left",
+            )
+            if processed:
+                has_pose = True
+                # Landmarks validados y filtrados: los no confiables llegan con visibilidad 0.
+                landmarks = processed.landmarks
+                subject = landmarks
+                landmark_data = serialize_landmarks(landmarks)
+                if self.lift_type == "Deadlift":
+                    deadlift_result = evaluate_deadlift(landmarks, timestamp_ms, self.deadlift_state)
+                    metrics = deadlift_result.metrics
+                    reason = deadlift_result.reason
+                    overlay_info = {
+                        "exercise": "Deadlift",
+                        "phase": deadlift_result.phase.value,
+                        "status": deadlift_result.status,
+                    }
+                    result_label = (
+                        "Bueno" if deadlift_result.status == "VALIDO"
+                        else "Nulo" if deadlift_result.status == "NO_VALIDO" else None
+                    )
+                elif self.lift_type == "Bench":
+                    bench_result = self.bench_state.update(landmarks, timestamp_ms)
+                    metrics = bench_result.metrics
+                    reason = bench_result.reason
+                    overlay_info = {
+                        "exercise": "Bench",
+                        "phase": bench_result.phase.value,
+                        "status": bench_result.status,
+                        "lines": [
+                            f"Wrist norm: {metrics.get('wrist_height_norm', None):.3f}"
+                            if metrics.get("wrist_height_norm") is not None
+                            else "Wrist norm: -",
+                            f"Scale len: {metrics.get('scale_len', None):.3f}"
+                            if metrics.get("scale_len") is not None
+                            else "Scale len: -",
+                            f"Elbow L: {metrics.get('elbow_angle_l', None):.1f}"
+                            if metrics.get("elbow_angle_l") is not None
+                            else "Elbow L: -",
+                            f"Elbow R: {metrics.get('elbow_angle_r', None):.1f}"
+                            if metrics.get("elbow_angle_r") is not None
+                            else "Elbow R: -",
+                            f"Motivo: {bench_result.reason}"
+                            if bench_result.reason
+                            else "",
+                        ],
+                    }
+                    result_label = (
+                        "Bueno" if bench_result.status == "VALIDO"
+                        else "Nulo" if bench_result.status == "NO_VALIDO" else None
+                    )
+                elif self.lift_type == "Squat":
+                    angles = dict(processed.angles)
+                    # Rodilla del otro lado: en una sentadilla se doblan las dos; al caminar, una.
+                    other_side = "right" if angles.get("side") == "left" else "left"
+                    if len(landmarks) > max(LEG_SIDES[1]):
+                        angles["knee_angle_other"] = compute_joint_angles(landmarks, side=other_side).get("knee_angle")
+                        vector = thigh_vector(landmarks, angles.get("side"), frame.shape)
+                        if vector is not None:
+                            self.thigh_lengths.append((t_capture, math.hypot(*vector)))
+                        while self.thigh_lengths and t_capture - self.thigh_lengths[0][0] > THIGH_REFERENCE_SECONDS:
+                            self.thigh_lengths.popleft()
+                        reference = max((length for _, length in self.thigh_lengths), default=None)
+                        angles["thigh_angle"] = thigh_angle(vector, reference)
+                    # Si las piernas no se ven completas (por ejemplo, la persona está pegada
+                    # al celular), MediaPipe inventa rodillas y tobillos: no se usan.
+                    if not legs_in_frame(landmarks):
+                        angles = {**angles, "knee_angle": None, "hip_angle": None, "knee_angle_other": None,
+                                  "thigh_angle": None}
+                    if self.recording is not None and self.recording.arming:
+                        # Cuenta regresiva: lo que pase junto al celular no cuenta.
+                        self.squat_state.reset()
+                    squat_result = self.squat_state.update(angles, timestamp_ms)
+                    metrics = squat_result.metrics
+                    reason = squat_result.reason
+                    overlay_info = {
+                        "exercise": "Squat",
+                        "phase": squat_result.phase.value,
+                        "status": squat_result.status,
+                    }
+                    result_label = (
+                        "Bueno" if squat_result.status == "VALIDO"
+                        else "Nulo" if squat_result.status == "NO_VALIDO" else None
+                    )
+                else:
+                    metrics = dict(processed.angles)
+                metrics = {**metrics, **_angles_3d_summary(processed)}
+                frame = draw_pose_overlay(
+                    frame, landmarks, metrics, result_label=result_label, overlay_info=overlay_info,
+                    show_text=False,
+                )
+                # La barra verde se mantiene un instante para que se alcance a ver.
+                now = time.monotonic()
+                if requirement_met(self.lift_type, metrics):
+                    self.requirement_met_at = now
+                if self.requirement_met_at is not None and now - self.requirement_met_at <= REQUIREMENT_BAR_HOLD_SECONDS:
+                    frame = draw_requirement_bar(frame, landmarks, self.lift_type)
+                    requirement_shown = True
+        except RuntimeError as exc:
+            pose_logger.error("PoseLandmarker error en LivePoseSession: %s", exc)
+            pose_error = "Análisis automático no disponible en este momento."
+
+        if self.recording:
+            self.recording.process(
+                frame, has_pose, metrics,
+                phase=(overlay_info or {}).get("phase"),
+                status=(overlay_info or {}).get("status"), reason=reason,
+            )
+            saved_result = self.recording.snapshot().get("result")
+            result_label = saved_result["ai_result"] if saved_result and self.recording.mode == "automatic" else None
+
+
+        self.timer.processed(t_capture)
+        self.overlay = {
+            "subject": _overlay_points(subject),
+            "others": [_overlay_points(other) for other in others],
+            "requirement": {"shown": requirement_shown, "label": REQUIREMENT_LABELS.get(self.lift_type)},
+            "result": result_label,
+            "phase": PHASE_LABELS.get(overlay_info.get("phase"), overlay_info.get("phase")) if overlay_info else None,
+        }
+        arm_remaining = self.recording.arm_remaining if self.recording is not None else 0
+        if arm_remaining > 0:
+            self.overlay["phase"] = f"ALÉJATE: EMPIEZA EN {math.ceil(arm_remaining)}"
+        # Estado por usuario para consultas JSON en /api/pose/latest.
+        publish_pose_result(
+            self.owner, timestamp_ms=timestamp_ms, has_pose=has_pose, body_angles=metrics,
+            landmarks=landmark_data, lift_type=self.lift_type or "", athlete_id=self.athlete_id,
+            phase=(overlay_info or {}).get("phase"),
+            status=(overlay_info or {}).get("status"), reason=reason,
+            result=result_label, error=pose_error,
+            people=len(self.tracker.last_candidates), manual_target=self.tracker.manual,
+            tracking=self.tracker.locked,
+            performance={**self.timer.summary(), "camera": self.camera_info, "model": POSE_MODEL_VARIANT},
+            quality=self.processor.stats.summary(),
+        )
+        return frame
+
+    def close(self, reason="La cámara se detuvo antes de completar la grabación"):
+        if self.closed:
+            return
+        self.closed = True
+        self.detector.close()
+        pose_logger.info("Sesión de pose cerrada: %s; calidad: %s",
+                         self.timer.summary(), self.processor.stats.summary())
+        if self.recording:
+            self.recording.finish(reason=reason)
+
+
+LEG_SIDES = ((23, 25, 27), (24, 26, 28))   # cadera, rodilla y tobillo de cada lado
+
+
+def legs_in_frame(landmarks, min_visibility=0.5, bottom_margin=0.02):
+    """True si cadera, rodilla y tobillo de al menos un lado están dentro de la imagen."""
+    def inside(point):
+        return (getattr(point, "visibility", 1.0) >= min_visibility
+                and 0.0 <= point.x <= 1.0 and 0.0 <= point.y <= 1.0 - bottom_margin)
+    if len(landmarks) <= max(LEG_SIDES[1]):
+        return True   # sin los puntos de las piernas no hay nada que filtrar
+    return any(all(inside(landmarks[i]) for i in side) for side in LEG_SIDES)
+
+
+THIGH_REFERENCE_SECONDS = 4.0
+
+
+def thigh_vector(landmarks, side, shape, min_visibility=0.5):
+    """(dx, dy) de rodilla a cadera en píxeles, o None si no son confiables."""
+    hip_i, knee_i, _ = LEG_SIDES[1] if side == "right" else LEG_SIDES[0]
+    hip, knee = landmarks[hip_i], landmarks[knee_i]
+    if min(getattr(hip, "visibility", 1.0), getattr(knee, "visibility", 1.0)) < min_visibility:
+        return None
+    height, width = shape[:2]
+    return (hip.x - knee.x) * width, (hip.y - knee.y) * height
+
+
+def thigh_angle(vector, reference_length):
+    """Inclinación del muslo respecto a la horizontal, en grados.
+
+    0° = paralelo al suelo; positivo = la cadera está más abajo que la rodilla.
+    Se divide la diferencia de altura entre el largo del muslo medido de pie
+    (``reference_length``): así sirve aunque la cámara no esté de costado, cuando el
+    muslo se ve acortado al bajar."""
+    if vector is None or not reference_length or reference_length < 1:
+        return None
+    ratio = max(-1.0, min(1.0, vector[1] / reference_length))
+    return math.degrees(math.asin(ratio))
+
+
+PHASE_LABELS = {
+    "STANDING": "DE PIE", "DESCENDING": "BAJANDO", "BOTTOM_POSITION": "ABAJO",
+    "ASCENDING": "SUBIENDO", "LOCKOUT": "TERMINADO",
+}
+REQUIREMENT_LABELS = {"Squat": "PROFUNDIDAD OK", "Deadlift": "BLOQUEO OK", "Bench": "CODO OK"}
+
+
+def _overlay_points(landmarks):
+    """Puntos normalizados para que el navegador dibuje el esqueleto sobre su propio video."""
+    if not landmarks:
+        return None
+    return [[round(p.x, 4), round(p.y, 4), round(getattr(p, "visibility", 1.0) or 0.0, 2)]
+            for p in landmarks]
+
+
 def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, view=None, recording=None, owner=None):
     try:
         cap, camera_info = open_camera_with_info(camera_index)
@@ -1309,158 +1591,15 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
         )
         return
 
-    process_max_width = vision_config.CameraConfig.from_env().process_max_width
-    timer = vision_config.StreamTimer()
-    detector = StreamPoseDetector()
-    processor = PoseFrameProcessor()
-    deadlift_state = DeadliftState()
-    bench_state = BenchStateMachine(view=view or "frontal")
-    squat_state = SquatStateMachine()
-    tracker = SubjectTracker(lift_type=lift_type)
-    was_locked = False
-    requirement_met_at = None
+    live = LivePoseSession(owner, lift_type, athlete_id, view, recording, camera_info)
     try:
         while True:
             ok, frame = cap.read()
             if not ok:
                 pose_logger.warning("La cámara dejó de entregar frames; se cierra el stream.")
                 break
-            # Timestamp real de captura (no se asume que la cámara mantenga 30 FPS).
-            t_capture, timestamp_ms = timer.capture()
-            frame = vision_config.resize_for_processing(frame, process_max_width)
-            has_pose = False
-            metrics = {"knee_angle": None, "hip_angle": None, "elbow_angle": None}
-            landmark_data = []
-            result_label = None
-            overlay_info = None
-            pose_error = None
-            reason = None
-            with LATEST_POSE_RESULT_LOCK:
-                has_request = owner in POSE_TARGET_REQUESTS
-                target = POSE_TARGET_REQUESTS.pop(owner, None)
-            if has_request:
-                if target is None:
-                    tracker.clear_target()
-                else:
-                    tracker.request_target(*target)
-            try:
-                pose_result = detector.detect(frame, timestamp_ms)
-                raw_landmarks = get_primary_landmarks(pose_result, tracker)
-                # Persona nueva (o elegida a mano): los filtros no deben arrastrar a la anterior.
-                if tracker.locked and (not was_locked or has_request):
-                    processor.reset()
-                was_locked = tracker.locked
-                # Las demás personas se dibujan en gris para que se vea a quién se sigue.
-                for other in tracker.last_candidates:
-                    if other is not raw_landmarks:
-                        draw_other_person(frame, other)
-                processed = processor.process(
-                    raw_landmarks, get_world_landmarks(pose_result, raw_landmarks), t=t_capture,
-                    side="auto" if lift_type == "Squat" else "left",
-                )
-                if processed:
-                    has_pose = True
-                    # Landmarks validados y filtrados: los no confiables llegan con visibilidad 0.
-                    landmarks = processed.landmarks
-                    landmark_data = serialize_landmarks(landmarks)
-                    if lift_type == "Deadlift":
-                        deadlift_result = evaluate_deadlift(landmarks, timestamp_ms, deadlift_state)
-                        metrics = deadlift_result.metrics
-                        reason = deadlift_result.reason
-                        overlay_info = {
-                            "exercise": "Deadlift",
-                            "phase": deadlift_result.phase.value,
-                            "status": deadlift_result.status,
-                        }
-                        result_label = (
-                            "Bueno" if deadlift_result.status == "VALIDO"
-                            else "Nulo" if deadlift_result.status == "NO_VALIDO" else None
-                        )
-                    elif lift_type == "Bench":
-                        bench_result = bench_state.update(landmarks, timestamp_ms)
-                        metrics = bench_result.metrics
-                        reason = bench_result.reason
-                        overlay_info = {
-                            "exercise": "Bench",
-                            "phase": bench_result.phase.value,
-                            "status": bench_result.status,
-                            "lines": [
-                                f"Wrist norm: {metrics.get('wrist_height_norm', None):.3f}"
-                                if metrics.get("wrist_height_norm") is not None
-                                else "Wrist norm: -",
-                                f"Scale len: {metrics.get('scale_len', None):.3f}"
-                                if metrics.get("scale_len") is not None
-                                else "Scale len: -",
-                                f"Elbow L: {metrics.get('elbow_angle_l', None):.1f}"
-                                if metrics.get("elbow_angle_l") is not None
-                                else "Elbow L: -",
-                                f"Elbow R: {metrics.get('elbow_angle_r', None):.1f}"
-                                if metrics.get("elbow_angle_r") is not None
-                                else "Elbow R: -",
-                                f"Motivo: {bench_result.reason}"
-                                if bench_result.reason
-                                else "",
-                            ],
-                        }
-                        result_label = (
-                            "Bueno" if bench_result.status == "VALIDO"
-                            else "Nulo" if bench_result.status == "NO_VALIDO" else None
-                        )
-                    elif lift_type == "Squat":
-                        squat_result = squat_state.update(processed.angles, timestamp_ms)
-                        metrics = squat_result.metrics
-                        reason = squat_result.reason
-                        overlay_info = {
-                            "exercise": "Squat",
-                            "phase": squat_result.phase.value,
-                            "status": squat_result.status,
-                        }
-                        result_label = (
-                            "Bueno" if squat_result.status == "VALIDO"
-                            else "Nulo" if squat_result.status == "NO_VALIDO" else None
-                        )
-                    else:
-                        metrics = dict(processed.angles)
-                    metrics = {**metrics, **_angles_3d_summary(processed)}
-                    frame = draw_pose_overlay(
-                        frame, landmarks, metrics, result_label=result_label, overlay_info=overlay_info,
-                        show_text=False,
-                    )
-                    # La barra verde se mantiene un instante para que se alcance a ver.
-                    now = time.monotonic()
-                    if requirement_met(lift_type, metrics):
-                        requirement_met_at = now
-                    if requirement_met_at is not None and now - requirement_met_at <= REQUIREMENT_BAR_HOLD_SECONDS:
-                        frame = draw_requirement_bar(frame, landmarks, lift_type)
-            except RuntimeError as exc:
-                pose_logger.error("PoseLandmarker error en realtime_pose_stream: %s", exc)
-                pose_error = "Análisis automático no disponible en este momento."
-
-            if recording:
-                recording.process(
-                    frame, has_pose, metrics,
-                    phase=(overlay_info or {}).get("phase"),
-                    status=(overlay_info or {}).get("status"), reason=reason,
-                )
-                saved_result = recording.snapshot().get("result")
-                result_label = saved_result["ai_result"] if saved_result and recording.mode == "automatic" else None
-
+            frame = live.process(frame)
             ret, jpg = cv2.imencode(".jpg", frame)
-            timer.processed(t_capture)
-
-            # Estado por usuario para consultas JSON en /api/pose/latest.
-            publish_pose_result(
-                owner, timestamp_ms=timestamp_ms, has_pose=has_pose, body_angles=metrics,
-                landmarks=landmark_data, lift_type=lift_type or "", athlete_id=athlete_id,
-                phase=(overlay_info or {}).get("phase"),
-                status=(overlay_info or {}).get("status"), reason=reason,
-                result=result_label, error=pose_error,
-                people=len(tracker.last_candidates), manual_target=tracker.manual,
-                tracking=tracker.locked,
-                performance={**timer.summary(), "camera": camera_info, "model": POSE_MODEL_VARIANT},
-                quality=processor.stats.summary(),
-            )
-
             if not ret:
                 continue
             yield (
@@ -1469,10 +1608,116 @@ def realtime_pose_stream(camera_index=None, lift_type=None, athlete_id=None, vie
             )
     finally:
         cap.release()
-        detector.close()
-        pose_logger.info("Stream cerrado: %s; calidad: %s", timer.summary(), processor.stats.summary())
-        if recording:
-            recording.finish(reason="La cámara se detuvo antes de completar la grabación")
+        live.close()
+
+
+# Cámara del dispositivo (celular): el navegador envía frames y cada usuario tiene su sesión.
+DEVICE_SESSIONS = {}
+DEVICE_SESSIONS_LOCK = threading.Lock()
+DEVICE_IDLE_SECONDS = 8.0
+DEVICE_FRAME_MAX_BYTES = 2 * 1024 * 1024
+# Del celular llegan ~10 frames por segundo y codificar un frame vertical cuesta ~65 ms:
+# a 20 FPS el video se atrasaba y tardaba varios segundos en cerrarse.
+DEVICE_VIDEO_FPS = 10.0
+LIFT_TYPES = {"Squat", "Bench", "Deadlift"}
+
+
+def close_idle_device_sessions(now=None):
+    """Cierra las sesiones de celulares que dejaron de enviar frames (y su grabación)."""
+    now = time.monotonic() if now is None else now
+    with DEVICE_SESSIONS_LOCK:
+        idle = [owner for owner, live in DEVICE_SESSIONS.items()
+                if now - live.last_seen > DEVICE_IDLE_SECONDS]
+        sessions = [DEVICE_SESSIONS.pop(owner) for owner in idle]
+    for live in sessions:
+        with live.lock:
+            live.close(reason="Se perdió la conexión con la cámara del dispositivo")
+
+
+@app.route("/api/pose/frame", methods=["POST"])
+def api_pose_frame():
+    """Analiza un frame enviado por la cámara del navegador (por ejemplo, un celular)."""
+    if require_login():
+        return jsonify(error="unauthorized"), 401
+    owner = session.get("user")
+    upload = request.files.get("frame")
+    if not upload:
+        return jsonify(error="Falta el frame."), 400
+    data = upload.read(DEVICE_FRAME_MAX_BYTES + 1)
+    if len(data) > DEVICE_FRAME_MAX_BYTES:
+        return jsonify(error="El frame es demasiado grande."), 413
+    frame = cv2.imdecode(np.frombuffer(data, dtype=np.uint8), cv2.IMREAD_COLOR)
+    if frame is None:
+        return jsonify(error="El frame no es una imagen válida."), 400
+
+    lift_type = request.form.get("lift_type", "")
+    lift_type = lift_type if lift_type in LIFT_TYPES else ""
+    athlete_id = request.form.get("athlete_id") or None
+    view = request.form.get("view", "frontal")
+    recording = None
+    recording_id = request.form.get("recording_id", "")
+    if recording_id:
+        with RECORDINGS_LOCK:
+            recording = RECORDINGS.get(recording_id)
+        if not recording or recording.owner != owner:
+            return jsonify(error="Grabación no encontrada."), 404
+        athlete_id, lift_type = str(recording.athlete_id), recording.lift_type
+    # Cambiar de atleta, levantamiento o grabación empieza una sesión de análisis nueva.
+    key = (lift_type, athlete_id, recording_id, request.form.get("stream_id", ""))
+    # El celular manda varios frames a la vez para no esperar la ida y vuelta de la red:
+    # cada uno lleva un número creciente y los que llegan tarde se descartan.
+    try:
+        seq = int(request.form.get("seq", ""))
+    except ValueError:
+        seq = None
+
+    close_idle_device_sessions()
+    with DEVICE_SESSIONS_LOCK:
+        live = DEVICE_SESSIONS.get(owner)
+        if seq is not None and live is not None and live.max_seq is not None and seq <= live.max_seq:
+            return jsonify(stale=True), 409
+        replaced = None
+        if live is None or live.key != key:
+            replaced = live
+            if recording is not None and recording.writer is None:
+                recording.video_fps = DEVICE_VIDEO_FPS
+            live = LivePoseSession(owner, lift_type, athlete_id, view, recording,
+                                   camera_info={"source": "device"}, key=key)
+            DEVICE_SESSIONS[owner] = live
+        if seq is not None:
+            live.max_seq = seq
+    if replaced is not None:
+        with replaced.lock:
+            replaced.close()
+    with live.lock:
+        if live.closed:
+            return jsonify(error="La sesión de cámara se cerró. Intenta de nuevo."), 409
+        if seq is not None and live.processed_seq is not None and seq < live.processed_seq:
+            return jsonify(stale=True), 409
+        live.processed_seq = seq
+        live.process(frame)
+        overlay = live.overlay
+    with LATEST_POSE_RESULT_LOCK:
+        latest = dict(LATEST_POSE_RESULTS.get(owner, EMPTY_POSE_RESULT))
+    return jsonify(
+        overlay=overlay,
+        recording=recording.snapshot() if recording else None,
+        has_pose=latest.get("has_pose"), people=latest.get("people"),
+        manual_target=latest.get("manual_target"), error=latest.get("error"),
+    )
+
+
+@app.route("/api/pose/frame/stop", methods=["POST"])
+def api_pose_frame_stop():
+    """El navegador apagó su cámara: se cierra la sesión (y su grabación, si la hay)."""
+    if require_login():
+        return jsonify(error="unauthorized"), 401
+    with DEVICE_SESSIONS_LOCK:
+        live = DEVICE_SESSIONS.pop(session.get("user"), None)
+    if live is not None:
+        with live.lock:
+            live.close()
+    return jsonify(ok=True)
 
 
 @app.route("/pose/stream")
@@ -1582,6 +1827,7 @@ def create_recording():
 def recording_status(recording_id):
     if require_login():
         return jsonify(error="unauthorized"), 401
+    close_idle_device_sessions()  # un celular que se desconectó termina su grabación
     with RECORDINGS_LOCK:
         recording = RECORDINGS.get(recording_id)
     if not recording or recording.owner != session.get("user"):

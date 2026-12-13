@@ -60,6 +60,9 @@ class RecordingRouteTests(unittest.TestCase):
         for _ in range(4):
             recording.process(np.zeros((48, 64, 3), dtype=np.uint8), False, {})
         response = self.client.post(f"/api/recordings/{recording_id}", json={"action": "stop"})
+        self.assertEqual(response.json["state"], "saving")   # el video se cierra en segundo plano
+        recording.wait_saved(5)
+        response = self.client.get(f"/api/recordings/{recording_id}")
         self.assertEqual(response.json["state"], "done")
         result = response.json["result"]
         self.assertEqual(result["ai_result"], "Sin evaluar")
@@ -76,12 +79,13 @@ class RecordingRouteTests(unittest.TestCase):
         response = self.create("automatic", "Bench")
         recording_id = response.json["id"]
         recording = main.RECORDINGS[recording_id]
-        recording.min_duration = recording.post_roll = 0  # sin esperar en el test
+        recording.min_duration = recording.post_roll = recording.arm_delay = 0  # sin esperar en el test
         frame = np.zeros((48, 64, 3), dtype=np.uint8)
         for _ in range(3):
             recording.process(frame, True, {"elbow_angle": 175}, phase="IDLE")
         recording.process(frame, True, {"elbow_angle": 170}, phase="UNRACK")
         recording.process(frame, True, {"elbow_angle": 175}, phase="RACK", status="VALIDO")
+        recording.wait_saved(5)
         response = self.client.get(f"/api/recordings/{recording_id}")
         self.assertEqual(response.json["result"]["ai_result"], "Bueno")
         with self.client.get(response.json["result"]["image_path"]) as image:
@@ -109,6 +113,7 @@ class RecordingRouteTests(unittest.TestCase):
 
     def test_stream_records_automatic_attempt_and_releases_camera(self):
         recording_id = self.create("automatic", "Squat").json["id"]
+        main.RECORDINGS[recording_id].arm_delay = 0
         # Sentadilla completa: de pie, descenso, fondo sostenido (no un solo frame), ascenso y bloqueo.
         readings = ([(175, 175)] * 3 + [(140, 140)] * 3 + [(120, 120)] * 2 + [(85, 90)] * 4
                     + [(120, 125)] * 3 + [(175, 175)] * 4)
@@ -140,12 +145,14 @@ class RecordingRouteTests(unittest.TestCase):
              patch.object(main, "detect_pose_from_frame", return_value=object()), \
              patch.object(main, "get_primary_landmarks", return_value=[object()]), \
              patch.object(main, "serialize_landmarks", return_value=[]), \
+             patch.object(main, "_overlay_points", return_value=None), \
              patch.object(main, "PoseFrameProcessor", Processor), \
              patch.object(main, "draw_pose_overlay", side_effect=lambda frame, *args, **kwargs: frame), \
              patch.object(main, "draw_requirement_bar", side_effect=lambda frame, *args, **kwargs: frame):
             with self.client.get(f"/pose/stream?recording_id={recording_id}") as response:
                 self.assertEqual(response.data.count(b"Content-Type: image/jpeg"), len(readings))
         self.assertTrue(camera.released)
+        main.RECORDINGS[recording_id].wait_saved(5)
         status = self.client.get(f"/api/recordings/{recording_id}").json
         self.assertEqual(status["state"], "done")
         self.assertEqual(status["result"]["ai_result"], "Bueno")
