@@ -40,6 +40,11 @@ MIN_CONFIRM_FRAMES = 2
 # Un frame sin medición no reinicia las rachas si la pausa es corta.
 MAX_MISSING_MS = 700
 
+# Movimientos que no son una sentadilla (caminar hacia la posición, acomodarse): se
+# descartan sin resultado en vez de marcar Nulo.
+NOT_A_SQUAT_KNEE = 135         # la rodilla nunca bajó de aquí
+STRAIGHT_OTHER_KNEE = 150      # la otra rodilla siguió estirada (se dio un paso)
+
 
 class SquatPhase(str, enum.Enum):
     STANDING = "STANDING"
@@ -52,10 +57,10 @@ class SquatPhase(str, enum.Enum):
 @dataclass
 class SquatResult:
     phase: SquatPhase
-    status: str                 # PENDIENTE, VALIDO o NO_VALIDO
+    status: str                 # PENDIENTE, VALIDO, NO_VALIDO o DESCARTADO
     reason: Optional[str]
     metrics: Dict[str, Optional[float]]
-    event: Optional[str]        # "start", "lockout" (válido) o "fail"
+    event: Optional[str]        # "start", "lockout" (válido), "fail" o "discard"
 
 
 class SquatStateMachine:
@@ -77,6 +82,8 @@ class SquatStateMachine:
         self.prev_stable = None
         self.start_ts = None
         self.depth = StableExtremum("min", window=3)
+        self.other_min = None
+        self.other_samples = 0
         self.last_ts = None
         self.frame_ms = None
         self.missing_since = None
@@ -91,6 +98,20 @@ class SquatStateMachine:
         metrics["knee_samples"] = self.depth.samples
         metrics["evaluable"] = self.evaluable
         return metrics
+
+    def _is_not_a_squat(self):
+        knee_min = self.depth.value
+        if knee_min is not None and knee_min > NOT_A_SQUAT_KNEE:
+            return True
+        # Una sola pierna doblada mientras la otra sigue estirada: es un paso.
+        return (self.other_samples >= 2 and self.other_min is not None
+                and self.other_min > STRAIGHT_OTHER_KNEE)
+
+    def _discard(self, angles):
+        """Vuelve a "de pie, listo" sin resultado."""
+        self.reset()
+        self.ready = True
+        return SquatResult(self.phase, "DESCARTADO", None, self._metrics(angles), "discard")
 
     def _finish(self):
         knee_min = self.depth.value
@@ -160,6 +181,10 @@ class SquatStateMachine:
 
         # Desde aquí el movimiento empezó: se acumula la profundidad robusta.
         stable = self.depth.add(knee)
+        other = angles.get("knee_angle_other")
+        if other is not None:
+            self.other_samples += 1
+            self.other_min = other if self.other_min is None else min(self.other_min, other)
         knee_min = self.depth.value
 
         if self.phase == SquatPhase.DESCENDING:
@@ -180,6 +205,8 @@ class SquatStateMachine:
                 self.phase = SquatPhase.DESCENDING   # seguía bajando
         elif self.phase == SquatPhase.ASCENDING:
             if self.upright_frames >= self._need(CONFIRM_FRAMES):
+                if self._is_not_a_squat():
+                    return self._discard(angles)
                 self.phase = SquatPhase.LOCKOUT
                 event = self._finish()
 

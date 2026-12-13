@@ -1,6 +1,7 @@
 """Recording lifecycle driven by the frames already processed by the camera stream."""
 
 from pathlib import Path
+import math
 import queue
 import threading
 import time
@@ -18,9 +19,12 @@ class BackgroundVideoWriter:
     (la cámara del celular), cada uno se repite varias veces para mantener la velocidad
     real del video. Hacerlo dentro del análisis lo frenaba hasta ~3 frames por segundo."""
 
+    MAX_BACKLOG = 40   # frames pendientes; si el equipo no alcanza, se omiten (memoria acotada)
+
     def __init__(self, writer):
         self.writer = writer
         self.queue = queue.Queue()
+        self.dropped = 0
         self.thread = threading.Thread(target=self._run, name="video-writer", daemon=True)
         self.thread.start()
 
@@ -28,8 +32,12 @@ class BackgroundVideoWriter:
         return self.writer.isOpened()
 
     def write_many(self, frame, count):
-        if count > 0:
-            self.queue.put((frame.copy(), count))
+        if count <= 0:
+            return
+        if self.queue.qsize() >= self.MAX_BACKLOG:
+            self.dropped += 1
+            return
+        self.queue.put((frame.copy(), count))
 
     def write(self, frame):
         self.write_many(frame, 1)
@@ -54,6 +62,10 @@ class BackgroundVideoWriter:
 MIN_VIDEO_SECONDS = 5.0       # duración mínima total del video
 POST_ROLL_SECONDS = 1.5       # segundos que se siguen grabando después del resultado
 MAX_WAIT_SECONDS = 120.0      # sin iniciar el levantamiento en este tiempo, se cancela
+# Al activar el modo automático la persona suele estar junto al celular: durante estos
+# segundos no se evalúa, para que se aleje (de cerca MediaPipe inventa piernas y
+# detectaba sentadillas falsas).
+ARM_DELAY_SECONDS = 3.0
 NO_POSE_RESET_SECONDS = 1.0   # sin ver a la persona este tiempo, se pierde el "Listo"
 
 # Fases de cada máquina de estados: posición inicial y fases en las que ya empezó.
@@ -68,7 +80,7 @@ ACTIVE_PHASES = {
 class LiftRecording:
     def __init__(self, owner, athlete_id, lift_type, mode, output_dir, persist,
                  clock=time.monotonic, writer_factory=None, min_duration=MIN_VIDEO_SECONDS,
-                 post_roll=POST_ROLL_SECONDS):
+                 post_roll=POST_ROLL_SECONDS, arm_delay=ARM_DELAY_SECONDS):
         self.id = uuid.uuid4().hex
         self.owner = owner
         self.athlete_id = athlete_id
@@ -84,6 +96,8 @@ class LiftRecording:
         self.state = "waiting" if mode == "automatic" else "starting"
         self.message = "Esperando postura inicial" if mode == "automatic" else "Preparando grabación"
         self.writer = None
+        self.arm_delay = arm_delay
+        self.video_fps = VIDEO_FPS   # la cámara del celular graba a menos FPS (ver main.py)
         self.last_frame = None
         self.last_metrics = {}
         self.min_duration = min_duration
@@ -108,6 +122,21 @@ class LiftRecording:
         self.result = None
         self.error = None
 
+    @property
+    def arm_remaining(self):
+        """Segundos que faltan de la cuenta regresiva inicial (0 si ya terminó)."""
+        with self.lock:
+            if self.mode != "automatic" or self.state != "waiting":
+                return 0.0
+            if self.video_start is None:
+                return self.arm_delay
+            return max(0.0, self.arm_delay - (self.clock() - self.video_start))
+
+    @property
+    def arming(self):
+        """True durante la cuenta regresiva inicial del modo automático."""
+        return self.arm_remaining > 0
+
     def snapshot(self):
         with self.lock:
             return {
@@ -121,7 +150,7 @@ class LiftRecording:
         height, width = frame.shape[:2]
         self.writer = self.writer_factory(
             str(self.output_dir / self.video_filename),
-            cv2.VideoWriter_fourcc(*"VP80"), VIDEO_FPS, (width, height),
+            cv2.VideoWriter_fourcc(*"VP80"), self.video_fps, (width, height),
         )
         if not self.writer.isOpened():
             self.writer.release()
@@ -153,8 +182,8 @@ class LiftRecording:
         """Escribe a velocidad real: si la cámara entrega pocos frames por segundo
         (la detección de pose es lenta), repite el frame para que el video no dure menos
         que el levantamiento; si entrega de más, omite los sobrantes."""
-        due = int((at - self.video_start) * VIDEO_FPS) + 1
-        count = max(0, min(due - self.frames_written, int(VIDEO_FPS * 2)))
+        due = int((at - self.video_start) * self.video_fps) + 1
+        count = max(0, min(due - self.frames_written, int(self.video_fps * 2)))
         if isinstance(self.writer, BackgroundVideoWriter):
             self.writer.write_many(frame, count)
         else:
@@ -174,7 +203,7 @@ class LiftRecording:
 
     def process(self, frame, has_pose, metrics, phase=None, status=None, reason=None):
         with self.lock:
-            if self.state in {"done", "cancelled", "error"}:
+            if self.state in {"done", "cancelled", "error", "saving"}:
                 return
             now = self.now = self.clock()
             self.last_frame = frame.copy()
@@ -192,6 +221,10 @@ class LiftRecording:
                     self._discard_video()
                     self.state = "cancelled"
                     self.message = "No se detectó el inicio del levantamiento. Grabación cancelada."
+                    return
+                remaining = self.arm_delay - (now - self.video_start)
+                if remaining > 0:
+                    self.message = f"Aléjate y colócate en posición: empieza en {math.ceil(remaining)} s"
                     return
                 if not has_pose:
                     # Un frame suelto sin pose (frecuente con la cámara del celular) no
@@ -257,6 +290,16 @@ class LiftRecording:
                                             "y se requiere 100° o menos.")
             elif status in {"VALIDO", "NO_VALIDO"}:
                 self._decide("Bueno" if status == "VALIDO" else "Nulo", reason)
+            elif status == "DESCARTADO":
+                # No era un levantamiento (por ejemplo, caminar a la posición): se sigue
+                # esperando el intento real, con el video corriendo.
+                self.state = "waiting"
+                self.ready = True
+                self.knee_min = None
+                self.evidence_frame = None
+                self.started_at = None
+                self.message = "Listo: inicia el levantamiento"
+                return
             if self.pending is None and now - self.last_pose_at >= 2:
                 self._decide("Nulo", "Se perdió de vista al atleta durante el levantamiento.")
             elif self.pending is None and now - self.started_at >= 30:
@@ -270,7 +313,7 @@ class LiftRecording:
 
     def finish(self, result=None, reason=None):
         with self.lock:
-            if self.state in {"done", "cancelled", "error"}:
+            if self.state in {"done", "cancelled", "error", "saving"}:
                 return
             if self.writer is None or self.state == "waiting":
                 # Detenida antes de que empezara el levantamiento: no se guarda nada.
@@ -278,8 +321,7 @@ class LiftRecording:
                 self.state = "cancelled"
                 self.message = reason or "Grabación cancelada antes de iniciar"
                 return
-            self.writer.release()
-            self.writer = None
+            writer, self.writer = self.writer, None
             metrics = dict(self.last_metrics)
             if self.pending is not None:
                 # El resultado ya estaba decidido; detener antes solo acorta el video.
@@ -287,10 +329,32 @@ class LiftRecording:
             result = "Sin evaluar" if self.mode == "normal" else result or "Nulo"
             if result == "Nulo" and not reason:
                 reason = "El levantamiento no se completó."
+            evidence = self.evidence_frame if self.evidence_frame is not None else self.last_frame
+            if self.knee_min is not None:
+                metrics["knee_min"] = self.knee_min
+            if isinstance(writer, BackgroundVideoWriter):
+                # Terminar de codificar puede tardar unos segundos: se hace aparte para
+                # que el análisis en vivo no se congele mientras tanto.
+                self.state = "saving"
+                self.message = f"Resultado: {result}. Guardando video…"
+                self.save_thread = threading.Thread(
+                    target=self._complete, args=(writer, evidence, result, reason, metrics),
+                    name="video-save", daemon=True)
+                self.save_thread.start()
+                return
+            self._complete(writer, evidence, result, reason, metrics)
+
+    def wait_saved(self, timeout=None):
+        """Espera a que termine de guardarse el video (si se está guardando)."""
+        thread = getattr(self, "save_thread", None)
+        if thread is not None:
+            thread.join(timeout)
+
+    def _complete(self, writer, evidence, result, reason, metrics):
+        """Cierra el video y guarda el intento."""
+        writer.release()
+        with self.lock:
             try:
-                evidence = self.evidence_frame if self.evidence_frame is not None else self.last_frame
-                if self.knee_min is not None:
-                    metrics["knee_min"] = self.knee_min
                 self.result = self.persist(self, evidence, result, reason, metrics)
                 self.state = "done"
                 self.message = "Intento automático guardado" if self.mode == "automatic" else "Video guardado"

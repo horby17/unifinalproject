@@ -1,3 +1,4 @@
+from datetime import datetime
 import json
 import logging
 import secrets
@@ -23,7 +24,7 @@ from deadlift_rules import DeadliftState, evaluate_deadlift
 from bench_rules import BenchStateMachine
 from recording_engine import LiftRecording
 from pose_tracking import SubjectTracker
-from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d
+from pose_quality import PoseFrameProcessor, StableExtremum, angle_2d, compute_joint_angles
 from squat_rules import SQUAT_MAX_KNEE, SquatStateMachine
 import vision_config
 
@@ -146,6 +147,9 @@ class Attempt(Base):
     ai_result = Column(String(20), nullable=False)
     fail_reason = Column(Text, nullable=True)
     body_angles = Column(Text, nullable=True)
+    # Misma forma que los registros antiguos: "AAAA-MM-DD HH:MM:SS" (hora local).
+    created_at = Column(String(19), nullable=True,
+                        default=lambda: datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
 
 
 def init_db():
@@ -1420,7 +1424,19 @@ class LivePoseSession:
                         else "Nulo" if bench_result.status == "NO_VALIDO" else None
                     )
                 elif self.lift_type == "Squat":
-                    squat_result = self.squat_state.update(processed.angles, timestamp_ms)
+                    angles = dict(processed.angles)
+                    # Rodilla del otro lado: en una sentadilla se doblan las dos; al caminar, una.
+                    other_side = "right" if angles.get("side") == "left" else "left"
+                    if len(landmarks) > max(LEG_SIDES[1]):
+                        angles["knee_angle_other"] = compute_joint_angles(landmarks, side=other_side).get("knee_angle")
+                    # Si las piernas no se ven completas (por ejemplo, la persona está pegada
+                    # al celular), MediaPipe inventa rodillas y tobillos: no se usan.
+                    if not legs_in_frame(landmarks):
+                        angles = {**angles, "knee_angle": None, "hip_angle": None, "knee_angle_other": None}
+                    if self.recording is not None and self.recording.arming:
+                        # Cuenta regresiva: lo que pase junto al celular no cuenta.
+                        self.squat_state.reset()
+                    squat_result = self.squat_state.update(angles, timestamp_ms)
                     metrics = squat_result.metrics
                     reason = squat_result.reason
                     overlay_info = {
@@ -1468,6 +1484,9 @@ class LivePoseSession:
             "result": result_label,
             "phase": PHASE_LABELS.get(overlay_info.get("phase"), overlay_info.get("phase")) if overlay_info else None,
         }
+        arm_remaining = self.recording.arm_remaining if self.recording is not None else 0
+        if arm_remaining > 0:
+            self.overlay["phase"] = f"ALÉJATE: EMPIEZA EN {math.ceil(arm_remaining)}"
         # Estado por usuario para consultas JSON en /api/pose/latest.
         publish_pose_result(
             self.owner, timestamp_ms=timestamp_ms, has_pose=has_pose, body_angles=metrics,
@@ -1491,6 +1510,19 @@ class LivePoseSession:
                          self.timer.summary(), self.processor.stats.summary())
         if self.recording:
             self.recording.finish(reason=reason)
+
+
+LEG_SIDES = ((23, 25, 27), (24, 26, 28))   # cadera, rodilla y tobillo de cada lado
+
+
+def legs_in_frame(landmarks, min_visibility=0.5, bottom_margin=0.02):
+    """True si cadera, rodilla y tobillo de al menos un lado están dentro de la imagen."""
+    def inside(point):
+        return (getattr(point, "visibility", 1.0) >= min_visibility
+                and 0.0 <= point.x <= 1.0 and 0.0 <= point.y <= 1.0 - bottom_margin)
+    if len(landmarks) <= max(LEG_SIDES[1]):
+        return True   # sin los puntos de las piernas no hay nada que filtrar
+    return any(all(inside(landmarks[i]) for i in side) for side in LEG_SIDES)
 
 
 PHASE_LABELS = {
@@ -1546,6 +1578,9 @@ DEVICE_SESSIONS = {}
 DEVICE_SESSIONS_LOCK = threading.Lock()
 DEVICE_IDLE_SECONDS = 8.0
 DEVICE_FRAME_MAX_BYTES = 2 * 1024 * 1024
+# Del celular llegan ~10 frames por segundo y codificar un frame vertical cuesta ~65 ms:
+# a 20 FPS el video se atrasaba y tardaba varios segundos en cerrarse.
+DEVICE_VIDEO_FPS = 10.0
 LIFT_TYPES = {"Squat", "Bench", "Deadlift"}
 
 
@@ -1606,6 +1641,8 @@ def api_pose_frame():
         replaced = None
         if live is None or live.key != key:
             replaced = live
+            if recording is not None and recording.writer is None:
+                recording.video_fps = DEVICE_VIDEO_FPS
             live = LivePoseSession(owner, lift_type, athlete_id, view, recording,
                                    camera_info={"source": "device"}, key=key)
             DEVICE_SESSIONS[owner] = live

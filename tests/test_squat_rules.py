@@ -105,7 +105,8 @@ class SquatRecordingTests(unittest.TestCase):
             return {"ai_result": result, "fail_reason": reason}
 
         recording = LiftRecording("admin", 1, "Squat", "automatic", self.temp.name, persist,
-                                  clock=lambda: self.now, writer_factory=Writer, min_duration=0, post_roll=0)
+                                  clock=lambda: self.now, writer_factory=Writer, min_duration=0, post_roll=0,
+                                  arm_delay=0)
         machine = SquatStateMachine()
         frame = np.zeros((8, 8, 3), dtype=np.uint8)
         for i, (knee, hip) in enumerate(STAND + DOWN + DEEP + UP + STAND):
@@ -161,3 +162,62 @@ class SquatLowFrameRateTests(unittest.TestCase):
         sequence = [(175, 175)] * 4 + [(140, 140)] + [(None, None)] * 10 + [(140, 140)]
         phases, events, _ = self.run_at(sequence, 100)
         self.assertEqual(events, [])
+
+
+class NotASquatTests(unittest.TestCase):
+    """Caminar hacia la posición o acomodarse no debe convertirse en un Nulo."""
+
+    def feed(self, machine, sequence):
+        results = []
+        for i, item in enumerate(sequence):
+            knee, hip = item[0], item[1]
+            other = item[2] if len(item) > 2 else None
+            results.append(machine.update({"knee_angle": knee, "hip_angle": hip, "knee_angle_other": other}, i * 100))
+        return results
+
+    def test_shallow_knee_bend_is_discarded(self):
+        machine = SquatStateMachine()
+        steps = [(175, 175)] * 3 + [(145, 160)] * 3 + [(140, 160)] * 3 + [(160, 165)] * 2 + [(175, 175)] * 4
+        results = self.feed(machine, steps)
+        self.assertIn("discard", [r.event for r in results])
+        self.assertNotIn("fail", [r.event for r in results])
+        self.assertEqual(machine.phase, SquatPhase.STANDING)
+        self.assertTrue(machine.ready)
+
+    def test_one_leg_bent_while_the_other_stays_straight_is_a_step(self):
+        machine = SquatStateMachine()
+        steps = ([(175, 175, 175)] * 3 + [(140, 160, 172)] * 2 + [(120, 150, 170)] * 3
+                 + [(150, 165, 175)] * 2 + [(175, 175, 175)] * 4)
+        results = self.feed(machine, steps)
+        self.assertEqual([r.event for r in results if r.event], ["start", "discard"])
+
+    def test_real_shallow_squat_is_still_a_nulo(self):
+        machine = SquatStateMachine()
+        steps = ([(175, 175, 175)] * 3 + [(140, 140, 142)] * 2 + [(118, 120, 119)] * 4
+                 + [(150, 150, 150)] * 2 + [(175, 175, 175)] * 4)
+        results = self.feed(machine, steps)
+        self.assertEqual([r.event for r in results if r.event], ["start", "fail"])
+
+    def test_recording_goes_back_to_waiting_after_a_discarded_move(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        clock = {"now": 0.0}
+
+        class Writer:
+            def __init__(self, *args): pass
+            def isOpened(self): return True
+            def write(self, frame): pass
+            def release(self): pass
+
+        recording = LiftRecording("admin", 1, "Squat", "automatic", temp.name, lambda *a: {},
+                                  clock=lambda: clock["now"], writer_factory=Writer, min_duration=0,
+                                  post_roll=0, arm_delay=0)
+        machine = SquatStateMachine()
+        frame = np.zeros((48, 64, 3), dtype=np.uint8)
+        steps = [(175, 175)] * 3 + [(145, 160)] * 3 + [(140, 160)] * 3 + [(160, 165)] * 2 + [(175, 175)] * 4
+        for i, (knee, hip) in enumerate(steps):
+            clock["now"] += 0.1
+            r = machine.update({"knee_angle": knee, "hip_angle": hip}, i * 100)
+            recording.process(frame, True, {"knee_angle": knee, "hip_angle": hip}, r.phase.value, r.status, r.reason)
+        self.assertEqual(recording.state, "waiting")
+        self.assertTrue(recording.ready)

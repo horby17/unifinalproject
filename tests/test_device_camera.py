@@ -57,6 +57,7 @@ class DeviceCameraTests(unittest.TestCase):
             self.assertEqual(self.send(recording_id=recording_id).status_code, 200)
         self.assertEqual(self.client.get(f"/api/recordings/{recording_id}").json["state"], "recording")
         self.client.post("/api/pose/frame/stop")
+        main.RECORDINGS[recording_id].wait_saved(5)
         status = self.client.get(f"/api/recordings/{recording_id}").json
         self.assertEqual(status["state"], "done")
         with self.db_factory() as db:
@@ -66,6 +67,8 @@ class DeviceCameraTests(unittest.TestCase):
         recording_id = self.client.post("/api/recordings", json={"athlete_id": 1, "lift_type": "Squat", "mode": "normal"}).json["id"]
         self.send(recording_id=recording_id)
         main.DEVICE_SESSIONS["admin"].last_seen -= main.DEVICE_IDLE_SECONDS + 1
+        self.assertEqual(self.client.get(f"/api/recordings/{recording_id}").json["state"], "saving")
+        main.RECORDINGS[recording_id].wait_saved(5)
         status = self.client.get(f"/api/recordings/{recording_id}").json
         self.assertEqual(status["state"], "done")
         self.assertEqual(main.DEVICE_SESSIONS, {})
@@ -116,3 +119,30 @@ class DeviceFrameOrderTests(unittest.TestCase):
     def test_frames_without_number_still_work(self):
         self.assertEqual(self.send().status_code, 200)
         self.assertEqual(self.send().status_code, 200)
+
+
+class LegsInFrameTests(unittest.TestCase):
+    """Pegado al celular, MediaPipe inventa piernas fuera de la imagen: no deben contar."""
+
+    def body(self, ankle_y=0.9, visibility=0.9):
+        points = [SimpleNamespace(x=0.5, y=0.3, visibility=visibility) for _ in range(33)]
+        for hip, knee, ankle in main.LEG_SIDES:
+            points[hip].y, points[knee].y, points[ankle].y = 0.5, 0.7, ankle_y
+        return points
+
+    def test_full_legs_count(self):
+        self.assertTrue(main.legs_in_frame(self.body()))
+
+    def test_ankles_below_the_image_do_not_count(self):
+        self.assertFalse(main.legs_in_frame(self.body(ankle_y=1.15)))
+
+    def test_hidden_legs_do_not_count(self):
+        self.assertFalse(main.legs_in_frame(self.body(visibility=0.2)))
+
+    def test_phone_recording_uses_lower_video_fps(self):
+        DeviceCameraTests.setUp(self)
+        recording_id = self.client.post("/api/recordings", json={"athlete_id": 1, "lift_type": "Squat", "mode": "normal"}).json["id"]
+        DeviceCameraTests.send(self, recording_id=recording_id)
+        self.assertEqual(main.RECORDINGS[recording_id].video_fps, main.DEVICE_VIDEO_FPS)
+        self.client.post("/api/pose/frame/stop")
+        main.RECORDINGS[recording_id].wait_saved(5)

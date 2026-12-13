@@ -36,7 +36,8 @@ function updateRecordingControls() {
   athleteSelect.disabled = Boolean(active || recordingBusy);
   liftType.disabled = Boolean(active || recordingBusy);
   recordingMode.disabled = Boolean(active || recordingBusy);
-  recordBtn.disabled = recordingBusy || (isCameraDisabled() && !active);
+  const saving = Boolean(currentRecording && currentRecording.state === "saving");
+  recordBtn.disabled = recordingBusy || saving || (isCameraDisabled() && !active);
   recordBtn.textContent = active
     ? (currentRecording.state === "waiting" ? "Cancelar automático" : "Detener grabación")
     : (selectedRecordingMode() === "automatic" ? "Activar automático" : "Iniciar grabación");
@@ -92,7 +93,7 @@ function pollRecording(id) {
       const data = await recordingRequest(`/api/recordings/${id}`);
       if (!currentRecording || currentRecording.id !== id) return;
       renderRecording(data);
-      if (isRecordingActive()) pollRecording(id);
+      if (isRecordingActive() || data.state === "saving") pollRecording(id);
     } catch (error) {
       showRecordingFeedback("No se pudo consultar la grabación. Intentando reconectar…");
       if (currentRecording && currentRecording.id === id && isRecordingActive()) pollRecording(id);
@@ -107,6 +108,7 @@ async function stopRecording() {
   });
   clearTimeout(recordingTimer);
   renderRecording(data);
+  if (data.state === "saving") pollRecording(data.id);
 }
 
 if (recordBtn) {

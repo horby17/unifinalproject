@@ -35,7 +35,8 @@ class RecordingTests(unittest.TestCase):
             self.saved.append((result, reason, metrics, frame.copy()))
             return {"ai_result": result, "fail_reason": reason}
         return LiftRecording("admin", 1, lift, mode, self.temp.name, persist,
-                             clock=lambda: self.now, writer_factory=writer, min_duration=min_duration, post_roll=post_roll)
+                             clock=lambda: self.now, writer_factory=writer, min_duration=min_duration, post_roll=post_roll,
+                             arm_delay=0)
 
     def feed(self, recording, knee=175, hip=175, has_pose=True, phase=None, status=None, reason=None, count=1):
         for _ in range(count):
@@ -254,3 +255,28 @@ class BackgroundWriterTests(unittest.TestCase):
         self.assertEqual(len(inner.frames), 6)
         self.assertEqual(int(inner.frames[0].max()), 0)
         self.assertTrue(inner.released)
+
+
+class ArmDelayTests(unittest.TestCase):
+    """Al activar el modo automático hay unos segundos para alejarse del celular."""
+
+    def test_nothing_is_evaluated_during_the_countdown(self):
+        self.now = 0.0
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        r = LiftRecording("admin", 1, "Squat", "automatic", temp.name, lambda *a: {},
+                          clock=lambda: self.now, writer_factory=FakeWriter, min_duration=0, post_roll=0,
+                          arm_delay=3.0)
+        frame = np.zeros((48, 64, 3), dtype=np.uint8)
+        for phase in ["STANDING"] * 5 + ["DESCENDING"] * 5:
+            self.now += 0.2
+            r.process(frame, True, {"knee_angle": 120, "hip_angle": 120}, phase)
+        self.assertEqual(r.state, "waiting")
+        self.assertTrue(r.arming)
+        self.assertIn("empieza en", r.message)
+        self.now = 3.5
+        for phase in ["STANDING"] * 3 + ["DESCENDING"]:
+            self.now += 0.1
+            r.process(frame, True, {"knee_angle": 120, "hip_angle": 120}, phase)
+        self.assertFalse(r.arming)
+        self.assertEqual(r.state, "recording")
