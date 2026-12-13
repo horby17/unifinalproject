@@ -119,3 +119,45 @@ class SquatRecordingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SquatLowFrameRateTests(unittest.TestCase):
+    """Con la cámara del celular por internet llegan pocos frames por segundo."""
+
+    def run_at(self, sequence, frame_ms):
+        machine = SquatStateMachine()
+        phases, events = [], []
+        for i, (knee, hip) in enumerate(sequence):
+            result = machine.update({"knee_angle": knee, "hip_angle": hip}, int(i * frame_ms))
+            if not phases or phases[-1] != result.phase:
+                phases.append(result.phase)
+            if result.event:
+                events.append(result.event)
+        return phases, events, result
+
+    def test_squat_at_three_fps_is_detected_start_to_end(self):
+        # ~3 FPS: una sentadilla de ~2 s deja muy pocos frames en cada fase.
+        sequence = [(175, 175)] * 2 + [(140, 140), (110, 115), (88, 90), (86, 88), (87, 88),
+                                       (120, 125), (150, 150), (172, 170), (175, 175)]
+        phases, events, result = self.run_at(sequence, 333)
+        self.assertEqual(events, ["start", "lockout"])
+        self.assertEqual(phases[-1], SquatPhase.LOCKOUT)
+        self.assertEqual(result.status, "VALIDO")
+
+    def test_missing_measurement_does_not_break_the_streak(self):
+        sequence = [(175, 175), (None, None), (175, 175), (140, 140), (None, None), (130, 135),
+                    (88, 90), (86, 88), (87, 88), (120, 125), (150, 150), (None, None),
+                    (172, 170), (175, 175)]
+        phases, events, result = self.run_at(sequence, 200)
+        self.assertEqual(events, ["start", "lockout"])
+
+    def test_full_frame_rate_keeps_the_original_confirmation(self):
+        # A 30 FPS siguen haciendo falta 3 frames: dos frames sueltos no inician el descenso.
+        flicker = [(175, 175)] * 4 + [(140, 175), (140, 175), (175, 175)] * 3
+        phases, events, _ = self.run_at(flicker, 33)
+        self.assertEqual(events, [])
+
+    def test_long_gap_resets_the_streak(self):
+        sequence = [(175, 175)] * 4 + [(140, 140)] + [(None, None)] * 10 + [(140, 140)]
+        phases, events, _ = self.run_at(sequence, 100)
+        self.assertEqual(events, [])

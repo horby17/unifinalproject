@@ -13,6 +13,7 @@ VIDEO_FPS = 20.0
 MIN_VIDEO_SECONDS = 5.0       # duración mínima total del video
 POST_ROLL_SECONDS = 1.5       # segundos que se siguen grabando después del resultado
 MAX_WAIT_SECONDS = 120.0      # sin iniciar el levantamiento en este tiempo, se cancela
+NO_POSE_RESET_SECONDS = 1.0   # sin ver a la persona este tiempo, se pierde el "Listo"
 
 # Fases de cada máquina de estados: posición inicial y fases en las que ya empezó.
 INITIAL_PHASES = {"Deadlift": "SETUP", "Bench": "IDLE", "Squat": "STANDING"}
@@ -54,6 +55,7 @@ class LiftRecording:
         self.last_pose_at = None
         self.created_at = clock()
         self.pose_frames = 0
+        self.no_pose_since = None
         self.ready_frames = 0
         self.movement_frames = 0
         self.return_frames = 0
@@ -144,10 +146,16 @@ class LiftRecording:
                     self.message = "No se detectó el inicio del levantamiento. Grabación cancelada."
                     return
                 if not has_pose:
-                    self.ready_frames = self.movement_frames = 0
-                    self.ready = False
-                    self.message = "Esperando una postura visible"
+                    # Un frame suelto sin pose (frecuente con la cámara del celular) no
+                    # quita el "Listo"; solo si la persona deja de verse un rato.
+                    if self.no_pose_since is None:
+                        self.no_pose_since = now
+                    if now - self.no_pose_since >= NO_POSE_RESET_SECONDS:
+                        self.ready_frames = self.movement_frames = 0
+                        self.ready = False
+                        self.message = "Esperando una postura visible"
                     return
+                self.no_pose_since = None
                 # Con fase (máquina de estados de squat_rules) la sentadilla sigue el mismo
                 # camino que banca y peso muerto; sin fase se conserva la lógica anterior.
                 if self.lift_type == "Squat" and phase is None:

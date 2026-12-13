@@ -88,3 +88,31 @@ class DeviceCameraTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeviceFrameOrderTests(unittest.TestCase):
+    """El celular manda varios frames a la vez; los que llegan tarde no se analizan."""
+
+    def setUp(self):
+        DeviceCameraTests.setUp(self)
+
+    send = DeviceCameraTests.send
+
+    def test_late_frames_are_discarded(self):
+        self.assertEqual(self.send(seq="10").status_code, 200)
+        self.assertEqual(self.send(seq="12").status_code, 200)
+        late = self.send(seq="11")
+        self.assertEqual(late.status_code, 409)
+        self.assertTrue(late.json["stale"])
+        self.assertEqual(main.DEVICE_SESSIONS["admin"].processed_seq, 12)
+
+    def test_late_frame_from_old_settings_does_not_replace_the_session(self):
+        self.send(seq="10", stream_id="1")
+        self.send(seq="11", stream_id="2")
+        session = main.DEVICE_SESSIONS["admin"]
+        self.assertEqual(self.send(seq="9", stream_id="1").status_code, 409)
+        self.assertIs(main.DEVICE_SESSIONS["admin"], session)
+
+    def test_frames_without_number_still_work(self):
+        self.assertEqual(self.send().status_code, 200)
+        self.assertEqual(self.send().status_code, 200)

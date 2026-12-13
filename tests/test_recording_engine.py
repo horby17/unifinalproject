@@ -47,6 +47,22 @@ class RecordingTests(unittest.TestCase):
         self.feed(recording, knee=140, hip=140, count=3)
         self.assertEqual(recording.state, "recording")
 
+    def test_one_frame_without_pose_keeps_the_athlete_ready(self):
+        r = self.make()
+        self.feed(r, phase="STANDING", count=3)
+        self.assertTrue(r.ready)
+        self.feed(r, knee=None, hip=None, has_pose=False)
+        self.assertTrue(r.ready)
+        self.feed(r, phase="DESCENDING")
+        self.assertEqual(r.state, "recording")
+
+    def test_losing_the_athlete_for_a_while_clears_ready(self):
+        r = self.make()
+        self.feed(r, phase="STANDING", count=3)
+        self.feed(r, knee=None, hip=None, has_pose=False, count=12)
+        self.assertFalse(r.ready)
+        self.assertEqual(r.message, "Esperando una postura visible")
+
     def test_waits_for_initial_posture_and_confirmed_movement(self):
         r = self.make()
         self.feed(r, knee=None, hip=None, has_pose=False, count=10)

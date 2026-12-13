@@ -10,6 +10,7 @@
   const MAX_WIDTH = 640;          // ancho que se envía al servidor
   const JPEG_QUALITY = 0.7;
   const MIN_INTERVAL_MS = 70;     // máximo ~14 frames por segundo
+  const MAX_IN_FLIGHT = 3;        // frames enviados esperando respuesta
   const CONNECTIONS = [
     [11, 13], [13, 15], [12, 14], [14, 16], [11, 12], [11, 23], [12, 24], [23, 24],
     [23, 25], [24, 26], [25, 27], [26, 28], [27, 29], [28, 30], [29, 31], [30, 32],
@@ -20,6 +21,9 @@
   let options = {};
   let generation = 0;
   let active = false;
+  // Número creciente de cada frame (empieza en la hora actual para seguir creciendo al recargar).
+  let seqCounter = Date.now();
+  let lastDrawnSeq = 0;
 
   const csrfToken = () => document.querySelector('meta[name="csrf-token"]')?.content || "";
   const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -103,6 +107,17 @@
     }
   }
 
+  // Fase del movimiento (DE PIE, BAJANDO, ABAJO, SUBIENDO) o resultado, arriba a la izquierda.
+  function drawStatus(ctx, text, result) {
+    if (!text) return;
+    ctx.font = "bold 16px sans-serif";
+    const width = ctx.measureText(text).width + 16;
+    ctx.fillStyle = "rgba(0, 0, 0, 0.65)";
+    ctx.fillRect(8, 8, width, 26);
+    ctx.fillStyle = result === "Bueno" ? "#3cc828" : result === "Nulo" ? "#ff4d4d" : "#ffffff";
+    ctx.fillText(text, 16, 27);
+  }
+
   function draw(data) {
     overlay.width = video.clientWidth;
     overlay.height = video.clientHeight;
@@ -116,38 +131,50 @@
       drawSkeleton(ctx, data.subject, "#00dc78", 3, true);
       if (data.requirement && data.requirement.shown) drawRequirementBar(ctx, data.subject, data.requirement.label);
     }
+    drawStatus(ctx, data.result ? data.result.toUpperCase() : data.phase, data.result);
+  }
+
+  // Varios frames en camino a la vez: así la ida y vuelta por internet (ngrok) no
+  // limita el análisis a 2-3 frames por segundo. El servidor descarta los que llegan tarde.
+  async function sendFrame(current, seq) {
+    const blob = await grabFrame();
+    const form = new FormData();
+    form.append("frame", blob, "frame.jpg");
+    form.append("lift_type", options.liftType || "");
+    form.append("athlete_id", options.athleteId || "");
+    form.append("recording_id", (options.recordingId && options.recordingId()) || "");
+    form.append("stream_id", String(current));
+    form.append("seq", String(seq));
+    const response = await fetch("/api/pose/frame", {
+      method: "POST", body: form, cache: "no-store", headers: { "X-CSRF-Token": csrfToken() },
+    });
+    const data = await response.json();
+    if (data.stale) return;  // llegó después de uno más nuevo
+    if (!response.ok) throw new Error(data.error || "El servidor no pudo analizar el frame.");
+    if (current !== generation || seq < lastDrawnSeq) return;
+    lastDrawnSeq = seq;
+    draw(data.overlay);
   }
 
   async function loop(current) {
     let failures = 0;
+    let inFlight = 0;
     while (active && current === generation) {
-      const startedAt = performance.now();
-      try {
-        if (video.readyState < 2 || !video.videoWidth) {
-          await sleep(100);
-          continue;
-        }
-        const blob = await grabFrame();
-        const form = new FormData();
-        form.append("frame", blob, "frame.jpg");
-        form.append("lift_type", options.liftType || "");
-        form.append("athlete_id", options.athleteId || "");
-        form.append("recording_id", (options.recordingId && options.recordingId()) || "");
-        form.append("stream_id", String(current));
-        const response = await fetch("/api/pose/frame", {
-          method: "POST", body: form, cache: "no-store", headers: { "X-CSRF-Token": csrfToken() },
-        });
-        const data = await response.json();
-        if (!response.ok) throw new Error(data.error || "El servidor no pudo analizar el frame.");
-        if (current !== generation) break;
-        failures = 0;
-        draw(data.overlay);
-      } catch (error) {
-        failures += 1;
-        if (failures === 5 && options.onError) options.onError("Se perdió la conexión con el servidor. Reintentando…");
-        await sleep(Math.min(2000, 300 * failures));
+      if (video.readyState < 2 || !video.videoWidth || inFlight >= MAX_IN_FLIGHT) {
+        await sleep(inFlight >= MAX_IN_FLIGHT ? 15 : 100);
+        continue;
       }
-      await sleep(Math.max(0, MIN_INTERVAL_MS - (performance.now() - startedAt)));
+      const startedAt = performance.now();
+      inFlight += 1;
+      sendFrame(current, ++seqCounter)
+        .then(() => { failures = 0; })
+        .catch(() => {
+          failures += 1;
+          if (failures === 5 && options.onError) options.onError("Se perdió la conexión con el servidor. Reintentando…");
+        })
+        .finally(() => { inFlight -= 1; });
+      const backoff = failures ? Math.min(2000, 300 * failures) : 0;
+      await sleep(Math.max(backoff, MIN_INTERVAL_MS - (performance.now() - startedAt)));
     }
   }
 

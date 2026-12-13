@@ -1323,6 +1323,8 @@ class LivePoseSession:
         self.lock = threading.Lock()
         self.closed = False
         self.overlay = {}
+        self.max_seq = None        # último número de frame admitido (cámara del celular)
+        self.processed_seq = None  # último número de frame analizado
 
     def process(self, frame):
         """Analiza un frame y devuelve el frame dibujado. Publica el resultado del usuario."""
@@ -1464,6 +1466,7 @@ class LivePoseSession:
             "others": [_overlay_points(other) for other in others],
             "requirement": {"shown": requirement_shown, "label": REQUIREMENT_LABELS.get(self.lift_type)},
             "result": result_label,
+            "phase": PHASE_LABELS.get(overlay_info.get("phase"), overlay_info.get("phase")) if overlay_info else None,
         }
         # Estado por usuario para consultas JSON en /api/pose/latest.
         publish_pose_result(
@@ -1490,6 +1493,10 @@ class LivePoseSession:
             self.recording.finish(reason=reason)
 
 
+PHASE_LABELS = {
+    "STANDING": "DE PIE", "DESCENDING": "BAJANDO", "BOTTOM_POSITION": "ABAJO",
+    "ASCENDING": "SUBIENDO", "LOCKOUT": "TERMINADO",
+}
 REQUIREMENT_LABELS = {"Squat": "PROFUNDIDAD OK", "Deadlift": "BLOQUEO OK", "Bench": "CODO OK"}
 
 
@@ -1584,22 +1591,35 @@ def api_pose_frame():
         athlete_id, lift_type = str(recording.athlete_id), recording.lift_type
     # Cambiar de atleta, levantamiento o grabación empieza una sesión de análisis nueva.
     key = (lift_type, athlete_id, recording_id, request.form.get("stream_id", ""))
+    # El celular manda varios frames a la vez para no esperar la ida y vuelta de la red:
+    # cada uno lleva un número creciente y los que llegan tarde se descartan.
+    try:
+        seq = int(request.form.get("seq", ""))
+    except ValueError:
+        seq = None
 
     close_idle_device_sessions()
     with DEVICE_SESSIONS_LOCK:
         live = DEVICE_SESSIONS.get(owner)
+        if seq is not None and live is not None and live.max_seq is not None and seq <= live.max_seq:
+            return jsonify(stale=True), 409
         replaced = None
         if live is None or live.key != key:
             replaced = live
             live = LivePoseSession(owner, lift_type, athlete_id, view, recording,
                                    camera_info={"source": "device"}, key=key)
             DEVICE_SESSIONS[owner] = live
+        if seq is not None:
+            live.max_seq = seq
     if replaced is not None:
         with replaced.lock:
             replaced.close()
     with live.lock:
         if live.closed:
             return jsonify(error="La sesión de cámara se cerró. Intenta de nuevo."), 409
+        if seq is not None and live.processed_seq is not None and seq < live.processed_seq:
+            return jsonify(stale=True), 409
+        live.processed_seq = seq
         live.process(frame)
         overlay = live.overlay
     with LATEST_POSE_RESULT_LOCK:
